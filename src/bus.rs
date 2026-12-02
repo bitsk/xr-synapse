@@ -100,10 +100,13 @@ impl Bus {
                 && (realm == Realm::Waydroid || p.enrolled.is_some()),
             "not enrolled"
         );
+        if let Some((_, pending, _)) = &p.transition {
+            ensure!(*pending == state, "conflicting transition");
+            return Ok(json!({"ok":true,"status":"dispatched"}));
+        }
         if p.state == Some(state) {
             return Ok(json!({"ok":true,"status":"already_applied"}));
         }
-        ensure!(p.transition.is_none(), "busy");
         let request = nonce()?;
         p.channel
             .send_nowait(&json!({"op":"schedule","request":request,"state":state}))?;

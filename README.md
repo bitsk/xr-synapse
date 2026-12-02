@@ -4,7 +4,7 @@ Synapse is the Lumen local fusion broker. A session may bind one enrolled adapte
 
 ## Session startup
 
-`xr-synapse-session -- xr-shell-direct ...` starts the daemon and compositor with opposite ends of a private connected Unix seqpacket pair. It owns the private runtime directory, terminates both children when either exits, and cleans the control socket. The WM consumes the inherited descriptor on startup. The public control path defaults to `$XDG_RUNTIME_DIR/xr-synapse/control.sock`.
+`xr-synapse-session -- xr-shell-direct ...` starts the daemon and compositor with opposite ends of a private connected Unix seqpacket pair. It owns the private runtime directory, terminates both children when either exits, and cleans the control socket. The WM consumes the inherited descriptor on startup. A system-level desktop supervisor uses `--handoff-fd` to receive only the WM endpoint via SCM_RIGHTS while the wrapper and adapters retain the ordinary user identity. Closing that supervisor channel withdraws the broker lifetime. The public control path defaults to `$XDG_RUNTIME_DIR/xr-synapse/control.sock`.
 
 A supervisor with an existing adapter passes `--adapter REALM=FD` to the session wrapper. A pre-enrolled desktop client or local Waydroid service can also be scheduled through systemd with `--unit REALM UNIT PEER_DIGEST`. The unit adapter observes the actual user service and acknowledges start, thaw, or freeze after reading its state. Waydroid uses `local` for the third argument. Only a Waydroid adapter that negotiates both scheduling and window lease reporting can trigger automatic idle freeze.
 
@@ -23,4 +23,4 @@ The repository supplies the bus, session wrapper and enrolled systemd service sc
 
 ## Acceptance
 
-Run `tests/check_bus.py PATH_TO_XR_SYNAPSE --wm-fixture PATH_TO_COGNITIVE_FIXTURE` after building the locked release. The test negotiates five controlled adapter endpoints, checks four protected operations on both the broker transport and the HyperSpace host controller fixture, rejects reuse, and checks local OTP and state acknowledgement. Hardware-specific endpoint and presentation measurements require connected providers and a headset.
+Run `tests/check_bus.py PATH_TO_XR_SYNAPSE --wm-fixture PATH_TO_COGNITIVE_FIXTURE` after building the locked release. The test negotiates five controlled adapter endpoints, checks four protected operations on both the broker transport and the HyperSpace host controller fixture, rejects reuse, and checks local OTP and state acknowledgement. Add `--idle-freeze` to wait for the full idle interval. `tests/check_unit.py PATH_TO_XR_SYNAPSE` uses the current systemd user manager and one uniquely named transient service to exercise actual cgroup freeze/thaw, query its independent `FreezerState`, and clean up. Hardware-specific endpoint and presentation measurements require connected providers and a headset.
