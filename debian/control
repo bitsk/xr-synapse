@@ -8,6 +8,6 @@ Rules-Requires-Root: no
 
 Package: xr-synapse
 Architecture: any
-Depends: ${misc:Depends}, ${shlibs:Depends}, python3
+Depends: ${misc:Depends}, ${shlibs:Depends}, python3, python3-dbus
 Description: Lumen local cross-device fusion broker
  Binds realm adapters and protected physical approvals to private local sockets.

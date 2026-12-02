@@ -3,6 +3,8 @@
 """Schedule an operator-enrolled desktop or Waydroid user service."""
 import argparse
 import json
+import os
+import time
 import re
 import select
 import socket
@@ -33,6 +35,55 @@ def observed(unit):
     return "active" if fields["ActiveState"] == "active" else "idle"
 
 
+def waydroid_session():
+    # Use Waydroid's container manager. Freezing the user-side launcher would
+    # leave Android processes running in the LXC container.
+    import dbus
+
+    bus = dbus.SystemBus()
+    owner = bus.get_name_owner("id.waydro.Container")
+    interface = dbus.Interface(
+        bus.get_object(owner, "/ContainerManager"), "id.waydro.ContainerManager"
+    )
+
+    def state():
+        info = interface.GetSession(timeout=3)
+        if not info:
+            return "idle"
+        if str(info.get("user_id")) != str(os.getuid()):
+            raise RuntimeError("Waydroid session is owned by another user")
+        states = {"RUNNING": "active", "FROZEN": "frozen", "STOPPED": "idle"}
+        if str(info.get("state")) not in states:
+            raise RuntimeError("Waydroid container state is unavailable")
+        return states[str(info["state"])]
+
+    def apply(unit, wanted):
+        current = state()
+        if current != wanted:
+            if wanted == "frozen" and current == "active":
+                interface.Freeze(timeout=5)
+            elif wanted == "active" and current == "frozen":
+                interface.Unfreeze(timeout=5)
+            elif wanted == "active" and current == "idle":
+                run(unit, "start")
+            else:
+                raise RuntimeError("Waydroid cannot enter the requested state")
+        deadline = time.monotonic() + 3
+        while (actual := state()) != wanted and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return actual
+
+    return state, apply
+
+
+def schedule_unit(unit, wanted):
+    if wanted == "active":
+        run(unit, "thaw" if observed(unit) == "frozen" else "start")
+    else:
+        run(unit, "freeze")
+    return observed(unit)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -50,10 +101,13 @@ def main():
         if args.peer_digest != "local":
             parser.error("Waydroid is a local service")
         peer = None
+        get_state, change_state = waydroid_session()
     else:
         if not re.fullmatch("[0-9a-f]{64}", args.peer_digest):
             parser.error("an enrolled peer digest is required")
         peer = args.peer_digest
+        get_state = lambda: observed(args.unit)
+        change_state = schedule_unit
     with socket.socket(fileno=args.fd) as channel:
         if channel.type != socket.SOCK_SEQPACKET or channel.family != socket.AF_UNIX:
             raise RuntimeError("private local channel required")
@@ -61,7 +115,7 @@ def main():
         def send(**message):
             channel.sendall(json.dumps(message).encode())
 
-        last = observed(args.unit)
+        last = get_state()
         send(
             op="ready",
             capabilities=["schedule"],
@@ -72,7 +126,7 @@ def main():
         )
         while True:
             if not select.select([channel], [], [], 2)[0]:
-                actual = observed(args.unit)
+                actual = get_state()
                 if actual != last:
                     last = actual
                     send(op="observed", state=actual)
@@ -88,16 +142,9 @@ def main():
                 continue
             state = message["state"]
             try:
-                if state == "active":
-                    if observed(args.unit) == "frozen":
-                        run(args.unit, "thaw")
-                    else:
-                        run(args.unit, "start")
-                elif state == "frozen":
-                    run(args.unit, "freeze")
-                else:
+                if state not in ("active", "frozen"):
                     continue
-                actual = observed(args.unit)
+                actual = change_state(args.unit, state)
             except (subprocess.SubprocessError, RuntimeError):
                 send(op="failed", request=message["request"])
                 continue
