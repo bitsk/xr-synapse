@@ -1,0 +1,112 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Schedule an operator-enrolled desktop or Waydroid user service."""
+import argparse
+import json
+import re
+import select
+import socket
+import subprocess
+
+
+def run(unit, *args):
+    return subprocess.check_output(
+        ["/usr/bin/systemctl", "--user", *args, "--", unit],
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=10,
+    ).strip()
+
+
+def observed(unit):
+    fields = dict(
+        line.split("=", 1)
+        for line in run(
+            unit, "show", "--property=LoadState,ActiveState,FreezerState"
+        ).splitlines()
+    )
+    if fields.get("LoadState") != "loaded":
+        raise RuntimeError("enrolled service is unavailable")
+    if fields.get("FreezerState") == "frozen":
+        return "frozen"
+    return "active" if fields["ActiveState"] == "active" else "idle"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "realm", choices=["waydroid", "cloud_android", "windows", "macos"]
+    )
+    parser.add_argument("unit")
+    parser.add_argument(
+        "peer_digest", help="enrolled peer fingerprint; use local for Waydroid"
+    )
+    parser.add_argument("fd", type=int)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9@._-]{0,127}\.service", args.unit):
+        parser.error("a fixed service unit is required")
+    if args.realm == "waydroid":
+        if args.peer_digest != "local":
+            parser.error("Waydroid is a local service")
+        peer = None
+    else:
+        if not re.fullmatch("[0-9a-f]{64}", args.peer_digest):
+            parser.error("an enrolled peer digest is required")
+        peer = args.peer_digest
+    with socket.socket(fileno=args.fd) as channel:
+        if channel.type != socket.SOCK_SEQPACKET or channel.family != socket.AF_UNIX:
+            raise RuntimeError("private local channel required")
+
+        def send(**message):
+            channel.sendall(json.dumps(message).encode())
+
+        last = observed(args.unit)
+        send(
+            op="ready",
+            capabilities=["schedule"],
+            version=1,
+            realm=args.realm,
+            enrolled_peer=peer,
+            state=last,
+        )
+        while True:
+            if not select.select([channel], [], [], 2)[0]:
+                actual = observed(args.unit)
+                if actual != last:
+                    last = actual
+                    send(op="observed", state=actual)
+                continue
+            data = channel.recv(4096)
+            if not data:
+                return
+            message = json.loads(data)
+            if (
+                set(message) != {"op", "request", "state"}
+                or message["op"] != "schedule"
+            ):
+                continue
+            state = message["state"]
+            try:
+                if state == "active":
+                    if observed(args.unit) == "frozen":
+                        run(args.unit, "thaw")
+                    else:
+                        run(args.unit, "start")
+                elif state == "frozen":
+                    run(args.unit, "freeze")
+                else:
+                    continue
+                actual = observed(args.unit)
+            except (subprocess.SubprocessError, RuntimeError):
+                send(op="failed", request=message["request"])
+                continue
+            last = actual
+            if state == actual:
+                send(op="state", request=message["request"], state=actual)
+            else:
+                send(op="failed", request=message["request"])
+
+
+if __name__ == "__main__":
+    main()

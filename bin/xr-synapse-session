@@ -1,0 +1,125 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tie the private Synapse approval channel to one native compositor lifetime."""
+import argparse
+import os
+from pathlib import Path
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adapter", action="append", default=[], metavar="REALM=FD")
+    parser.add_argument(
+        "--unit",
+        action="append",
+        default=[],
+        nargs=3,
+        metavar=("REALM", "UNIT", "ENROLLED_PEER"),
+    )
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.command[:1] == ["--"]:
+        args.command.pop(0)
+    if not args.command:
+        parser.error("a native compositor command is required")
+    adapters = [int(binding.split("=", 1)[1]) for binding in args.adapter]
+    if any(fd < 3 for fd in adapters) or len(set(adapters)) != len(adapters):
+        parser.error("adapter descriptors must be unique")
+    path = Path(
+        os.environ.get("XROS_SYNAPSE_SOCKET")
+        or Path(os.environ["XDG_RUNTIME_DIR"]) / "xr-synapse/control.sock"
+    )
+    if not path.is_absolute():
+        parser.error("Synapse requires an absolute private socket path")
+    # This process exclusively owns the directory, listens before starting the
+    # compositor and removes only the socket inode that it observed at startup.
+    path.parent.mkdir(mode=0o700)
+    children = []
+    inode = None
+    operator = Path(os.environ.get("XROS_SYNAPSE_EXECUTABLE", "/usr/bin/xr-synapse"))
+
+    def stopped(signum, frame):
+        raise SystemExit(128 + signum)
+
+    try:
+        for sig in [signal.SIGTERM, signal.SIGINT, signal.SIGHUP]:
+            signal.signal(sig, stopped)
+        launcher, gate = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with launcher, gate:
+            command = [operator, "serve", path, "--gate-fd", str(launcher.fileno())]
+            # Unit names and peer fingerprints are fixed by the session launcher.
+            # The cognitive socket exposes no path, argv or systemd authority.
+            unit_channels = []
+            for realm, unit, digest in args.unit:
+                broker_end, adapter_end = socket.socketpair(
+                    socket.AF_UNIX, socket.SOCK_SEQPACKET
+                )
+                with adapter_end:
+                    helper = Path(__file__).with_name("xr-synapse-unit-adapter")
+                    child = subprocess.Popen(
+                        [helper, realm, unit, digest, str(adapter_end.fileno())],
+                        pass_fds=[adapter_end.fileno()],
+                    )
+                children.append(child)
+                unit_channels.append(broker_end)
+                command.extend(["--adapter", f"{realm}={broker_end.fileno()}"])
+            for binding in args.adapter:
+                command.extend(["--adapter", binding])
+            daemon = subprocess.Popen(
+                command,
+                pass_fds=[
+                    launcher.fileno(),
+                    *adapters,
+                    *(c.fileno() for c in unit_channels),
+                ],
+                env={},
+            )
+            children.append(daemon)
+            launcher.close()
+            for channel in unit_channels:
+                channel.close()
+            for fd in adapters:
+                os.close(fd)
+            deadline = time.monotonic() + 3
+            while not path.exists():
+                if daemon.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Synapse startup failed")
+                time.sleep(0.01)
+            metadata = path.lstat()
+            if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid():
+                raise RuntimeError("Invalid Synapse control endpoint")
+            inode = metadata.st_ino
+            desktop = subprocess.Popen(
+                args.command,
+                pass_fds=[gate.fileno()],
+                env=dict(os.environ, XR_SYNAPSE_GATE_FD=str(gate.fileno())),
+            )
+            children.append(desktop)
+            gate.close()
+            while desktop.poll() is None and daemon.poll() is None:
+                time.sleep(0.05)
+            return desktop.returncode if desktop.returncode is not None else 1
+    finally:
+        for sig in [signal.SIGTERM, signal.SIGINT, signal.SIGHUP]:
+            signal.signal(sig, signal.SIG_IGN)
+        for child in reversed(children):
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        if path.exists() and inode is not None and path.lstat().st_ino == inode:
+            path.unlink()
+        path.parent.rmdir()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

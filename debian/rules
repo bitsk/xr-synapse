@@ -1,0 +1,24 @@
+#!/usr/bin/make -f
+CARGO_TARGET_DIR ?= $(CURDIR)/target
+export CARGO_TARGET_DIR
+export RUSTFLAGS := $(RUSTFLAGS) --remap-path-prefix=$(abspath $(CURDIR)/..)=/usr/src/lumen
+SDK_DIR ?= /usr/share/cargo/registry
+BUILD_SRC := $(CURDIR)/debian/build-src
+
+%:
+	dh $@ --buildsystem=none
+
+override_dh_auto_build:
+	mkdir -p $(BUILD_SRC)
+	cp -r src Cargo.toml Cargo.lock $(BUILD_SRC)/
+	sed -i 's|../xr-protocols/component-ipc|$(abspath $(SDK_DIR))/xr-component-ipc-1.0.0|' $(BUILD_SRC)/Cargo.toml
+	cargo $(if $(XR_CARGO_CONFIG),--config $(XR_CARGO_CONFIG)) build --release --locked --offline --manifest-path $(BUILD_SRC)/Cargo.toml $(if $(XR_CARGO_TARGET),--target $(XR_CARGO_TARGET))
+
+override_dh_auto_install:
+	install -Dm755 $(CARGO_TARGET_DIR)/$(if $(XR_CARGO_TARGET),$(XR_CARGO_TARGET)/)release/xr-synapse debian/xr-synapse/usr/bin/xr-synapse
+	install -Dm755 bin/xr-synapse-session debian/xr-synapse/usr/bin/xr-synapse-session
+
+	install -Dm755 bin/xr-synapse-unit-adapter debian/xr-synapse/usr/bin/xr-synapse-unit-adapter
+
+override_dh_auto_clean:
+	rm -rf $(BUILD_SRC)

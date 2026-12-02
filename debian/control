@@ -1,0 +1,13 @@
+Source: xr-synapse
+Section: utils
+Priority: optional
+Maintainer: openKylin XR SIG <xr@lists.openkylin.top>
+Build-Depends: debhelper-compat (= 13), cargo, rustc, librust-xr-component-ipc-dev
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: xr-synapse
+Architecture: any
+Depends: ${misc:Depends}, ${shlibs:Depends}, python3
+Description: Lumen local cross-device fusion broker
+ Binds realm adapters and protected physical approvals to private local sockets.

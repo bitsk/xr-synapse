@@ -1,13 +1,26 @@
 # xr-synapse
 
-Five-realm heterogeneous spatial fusion daemon for openKylin XR 1.0 (Project Lumen / 灵犀 · Synapse).
+Synapse is the Lumen local fusion broker. A session may bind one enrolled adapter for each of Waydroid, a physical phone, cloud Android, Windows and macOS. A missing adapter appears as unavailable. The Rust process opens Unix sockets only.
 
-## Five Execution Realms
+## Session startup
 
-1. **Local Virtual Android (Waydroid multi-window)**: zero-encode per-window `DMA-BUF` into `xr-wayland`, auto-frozen when idle.
-2. **Physical Mobile (iOS BLE ANCS/AMS/HFP + Android LAN/USB companion)**: `<30 ms` hardware-decoded `NV12 DMA-BUF`, local OTP extraction for A2XRUI autofill, and phone-as-spatial-trackpad mode.
-3. **Cloud Virtual Android**: hardware-decoded `NV12 DMA-BUF` elastic offload for memory-constrained devices.
-4. **LAN / Remote Windows**: Sunshine/Moonlight + FreeRDP 3.x (`RAIL` single-app seamless windows, YUV 4:4:4 text fidelity).
-5. **LAN / Remote macOS**: hardware-decoded `DMA-BUF` + automatic modifier mapping (`Ctrl/Super <-> Command`) + `libei` edge fly-in pointer/keyboard sharing.
+`xr-synapse-session -- xr-shell-direct ...` starts the daemon and compositor with opposite ends of a private connected Unix seqpacket pair. It owns the private runtime directory, terminates both children when either exits, and cleans the control socket. The WM consumes the inherited descriptor on startup. The public control path defaults to `$XDG_RUNTIME_DIR/xr-synapse/control.sock`.
 
-Controlled by `@openkylin-xr/dsh-plugin-synapse`; full specification in `../openkylin-xr-1.0-lumen/docs/cross-device-fusion-bus.md`.
+A supervisor with an existing adapter passes `--adapter REALM=FD` to the session wrapper. A pre-enrolled desktop client or local Waydroid service can also be scheduled through systemd with `--unit REALM UNIT PEER_DIGEST`. The unit adapter observes the actual user service and acknowledges start, thaw, or freeze after reading its state. Waydroid uses `local` for the third argument. Only a Waydroid adapter that negotiates both scheduling and window lease reporting can trigger automatic idle freeze.
+
+## Wire protocol
+
+Each Unix SOCK_SEQPACKET datagram carries one bounded JSON object. Message types and accepted fields are defined in [the contract](src/contract.rs). The listener requires a private session directory and verifies peer credentials. Capabilities are negotiated independently on each connection. Runtime adapter descriptors and the physical gate descriptor are handed to the daemon by its supervising session.
+
+| Channel | Requests and results |
+| --- | --- |
+| Agent control | `hello` negotiates version 1 and the `status`, `schedule`, or `request_gate` capabilities. Status returns five realm states, anonymous session-scoped action handles and counts. A successful schedule is dispatched until the adapter acknowledges the matching request. |
+| Enrolled realm | `ready` binds the expected realm, signed-off peer fingerprint, observed state and typed capabilities. `state`, `observed` and `failed` report provider outcomes. A Waydroid producer sends `window` with one SCM_RIGHTS DMA-BUF per mapped surface. Replacement, close and disconnect drop the owned descriptor. Presentation and explicit fences remain with the Wayland producer. An active, empty realm requests freeze after 30 seconds; a mapped window requests thaw. |
+| Protected offers | The adapter publishes an immutable action, short printable display labels, object digest and destination peer fingerprint. Pairing, file export, microphone and sensitive clipboard requests reach the same protected panel. Every request binds the agent connection, realm, complete offer and fresh nonce. The adapter may withdraw before approval. A controller release on the WM-owned panel decides the matching digest on the private channel. Each approved offer dispatches at most once. Cancellation, requester disconnect and expiry discard the intent. Adapters must execute the exact immutable object and peer named in the approval. |
+| Phone-local data | An enrolled phone sends a bounded summary to the opted-in local window adapter. The public status exposes a count. A focused local OTP field requests a one-use challenge, which is delivered to the paired phone. The matching digits return only to that local adapter within 20 seconds. A focus change sends `blur_otp` or opens a new field. The receiving app must recheck its focused field before insertion. |
+
+The repository supplies the bus, session wrapper and enrolled systemd service scheduler. Device-specific BLE/USB transports, remote display codecs and the Waydroid producer that supplies actual surface leases belong to the corresponding adapter integrations.
+
+## Acceptance
+
+Run `tests/check_bus.py PATH_TO_XR_SYNAPSE --wm-fixture PATH_TO_COGNITIVE_FIXTURE` after building the locked release. The test negotiates five controlled adapter endpoints, checks four protected operations on both the broker transport and the HyperSpace host controller fixture, rejects reuse, and checks local OTP and state acknowledgement. Hardware-specific endpoint and presentation measurements require connected providers and a headset.
