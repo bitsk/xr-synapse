@@ -3,6 +3,7 @@ mod bus;
 mod contract;
 use anyhow::{Context, Result, bail, ensure};
 use contract::Realm;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -12,6 +13,7 @@ use std::{
         unix::fs::{MetadataExt, PermissionsExt},
     },
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use xr_component_ipc::SeqPacket;
@@ -53,10 +55,18 @@ fn client(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-struct Bound<'a>(&'a Path);
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+struct Bound<'a>(&'a Path, u64);
 impl Drop for Bound<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0);
+        if fs::symlink_metadata(self.0).is_ok_and(|metadata| metadata.ino() == self.1) {
+            let _ = fs::remove_file(self.0);
+        }
     }
 }
 fn main() -> Result<()> {
@@ -104,15 +114,22 @@ fn main() -> Result<()> {
     }
     ensure!(extra.remainder().is_empty(), "missing channel argument");
     unsafe { libc::umask(0o077) };
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        ensure!(
+            unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) }
+                != libc::SIG_ERR,
+            "could not install shutdown handler"
+        );
+    }
     let listener = SeqPacket::listen(path)?;
-    let _bound = Bound(path);
+    let _bound = Bound(path, fs::symlink_metadata(path)?.ino());
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    loop {
+    while !STOP.load(Ordering::Relaxed) {
         if let Ok(Some(peer)) = listener.accept() {
             bus.connect(peer);
         }
         bus.tick();
         std::thread::sleep(Duration::from_millis(5));
     }
+    Ok(())
 }
-use serde::Deserialize;
