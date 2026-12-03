@@ -98,7 +98,8 @@ def setup(stack, binary, path, fixture=None):
             realm=realm,
             capabilities=["schedule", "offers"]
             + (["otp", "notifications"] if realm in ("phone", "waydroid") else [])
-            + (["window_leases"] if realm == "waydroid" else []),
+            + (["window_leases"] if realm == "waydroid" else [])
+            + (["launch", "notifications"] if realm == "cloud_android" else []),
             enrolled_peer=PEER if realm != "waydroid" else None,
             state="active",
         )
@@ -149,6 +150,12 @@ def test(args, fixture):
     ) as tmp, contextlib.ExitStack() as stack:
         path = Path(tmp) / "ctl"
         wire, channels, wm, status = setup(stack, args.binary, path, fixture)
+        assert not call(wire, op="open_app", app="org.example.editor")["ok"]
+        launcher = connect(stack, path)
+        assert call(launcher, op="hello", version=1, capabilities=["open_app"])["ok"]
+        assert not call(launcher, op="open_app", app="invalid\napp")["ok"]
+        assert call(launcher, op="open_app", app="org.example.editor")["status"] == "dispatched"
+        assert receive(channels["cloud_android"]) == {"op":"open_app","app":"org.example.editor"}
         provider = channels["windows"]
         for action in ACTIONS:
             spec, alias = publish(provider, status, action)

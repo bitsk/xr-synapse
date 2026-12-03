@@ -69,6 +69,22 @@ def main():
             # Unit names and peer fingerprints are fixed by the session launcher.
             # The cognitive socket exposes no path, argv or systemd authority.
             unit_channels = []
+            config = Path(os.environ.get("XROS_RVAB_CONFIG") or
+                          Path.home()/".config/xr-synapse/rvab.json")
+            if config.exists():
+                if any(row[0] == "cloud_android" for row in args.unit) or any(
+                        row.startswith("cloud_android=") for row in args.adapter):
+                    raise ValueError("remote Android already has a provider")
+                broker_end, adapter_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                with adapter_end:
+                    child = subprocess.Popen(
+                        [Path(__file__).with_name("xr-synapse-rvab"), config, str(adapter_end.fileno())],
+                        pass_fds=[adapter_end.fileno()],
+                        env={k: os.environ[k] for k in ("XDG_RUNTIME_DIR","HOME","XDG_DATA_HOME") if k in os.environ},
+                    )
+                children.append(child)
+                unit_channels.append(broker_end)
+                command.extend(["--adapter", f"cloud_android={broker_end.fileno()}"])
             for realm, unit, digest in args.unit:
                 broker_end, adapter_end = socket.socketpair(
                     socket.AF_UNIX, socket.SOCK_SEQPACKET

@@ -129,11 +129,33 @@ impl Bus {
                 return Ok(json!({"ok":true,"version":1,"capabilities":peer.caps}));
             }
             Request::Status {} => Capability::Status,
+            Request::OpenApp { .. } => Capability::OpenApp,
             Request::Schedule { .. } => Capability::Schedule,
             Request::RequestGate { .. } => Capability::RequestGate,
         };
         ensure!(peer.caps.contains(&need), "unnegotiated capability");
         match req {
+            Request::OpenApp { app } => {
+                let p = self
+                    .providers
+                    .get(&Realm::CloudAndroid)
+                    .context("provider unavailable")?;
+                ensure!(
+                    p.enrolled.is_some()
+                        && p.state == Some(State::Active)
+                        && p.transition.is_none()
+                        && p.features.contains(&Feature::Launch),
+                    "inactive Android provider"
+                );
+                ensure!(
+                    !app.trim().is_empty()
+                        && app.chars().count() <= 180
+                        && !app.chars().any(char::is_control),
+                    "invalid application selector"
+                );
+                p.channel.send_nowait(&json!({"op":"open_app","app":app}))?;
+                Ok(json!({"ok":true,"status":"dispatched"}))
+            }
             Request::Status {} => {
                 let realms:Vec<_>=Realm::ALL.iter().map(|r|{
                     let p=self.providers.get(r).filter(|p|p.state.is_some());
@@ -362,7 +384,8 @@ impl Bus {
             }
             Adapter::Notification { summary } => {
                 ensure!(
-                    r == Realm::Phone
+                    (r == Realm::Phone
+                        || (r == Realm::CloudAndroid && p.state == Some(State::Active)))
                         && p.enrolled.is_some()
                         && !summary.is_empty()
                         && summary.len() <= 512

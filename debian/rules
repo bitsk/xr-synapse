@@ -9,16 +9,23 @@ BUILD_SRC := $(CURDIR)/debian/build-src
 	dh $@ --buildsystem=none
 
 override_dh_auto_build:
+	$(MAKE) -C native OUT=$(BUILD_SRC)/native
 	mkdir -p $(BUILD_SRC)
 	cp -r src Cargo.toml Cargo.lock $(BUILD_SRC)/
 	sed -i 's|../xr-protocols/component-ipc|$(abspath $(SDK_DIR))/xr-component-ipc-1.0.0|' $(BUILD_SRC)/Cargo.toml
 	cargo $(if $(XR_CARGO_CONFIG),--config $(XR_CARGO_CONFIG)) build --release --locked --offline --manifest-path $(BUILD_SRC)/Cargo.toml $(if $(XR_CARGO_TARGET),--target $(XR_CARGO_TARGET))
 
 override_dh_auto_install:
+	install -Dm644 native/android-window.desktop debian/xr-synapse/usr/share/xr/synapse/android-window.desktop
 	install -Dm755 $(CARGO_TARGET_DIR)/$(if $(XR_CARGO_TARGET),$(XR_CARGO_TARGET)/)release/xr-synapse debian/xr-synapse/usr/bin/xr-synapse
 	install -Dm755 bin/xr-synapse-session debian/xr-synapse/usr/bin/xr-synapse-session
 
 	install -Dm755 bin/xr-synapse-unit-adapter debian/xr-synapse/usr/bin/xr-synapse-unit-adapter
+
+	install -Dm755 $(BUILD_SRC)/native/xr-synapse-window debian/xr-synapse/usr/bin/xr-synapse-window
+	install -Dm755 bin/xr-synapse-launch debian/xr-synapse/usr/bin/xr-synapse-launch
+	install -Dm755 bin/xr-synapse-android-host debian/xr-synapse/usr/bin/xr-synapse-android-host
+	install -Dm755 bin/xr-synapse-rvab debian/xr-synapse/usr/bin/xr-synapse-rvab
 
 override_dh_auto_clean:
 	rm -rf $(BUILD_SRC)

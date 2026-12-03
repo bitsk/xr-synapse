@@ -14,12 +14,22 @@ Each Unix SOCK_SEQPACKET datagram carries one bounded JSON object. Message types
 
 | Channel | Requests and results |
 | --- | --- |
-| Agent control | `hello` negotiates version 1 and the `status`, `schedule`, or `request_gate` capabilities. Status returns five realm states, anonymous session-scoped action handles and counts. A successful schedule is dispatched until the adapter acknowledges the matching request. |
+| Agent control | `hello` negotiates version 1 and the `status`, `schedule`, `open_app`, and `request_gate` capabilities. Status returns five realm states, anonymous session-scoped action handles and counts. A successful schedule is dispatched until the adapter acknowledges the matching request. |
 | Enrolled realm | `ready` binds the expected realm, signed-off peer fingerprint, observed state and typed capabilities. `state`, `observed` and `failed` report provider outcomes. A Waydroid producer sends `window` with one SCM_RIGHTS DMA-BUF per mapped surface. Replacement, close and disconnect drop the owned descriptor. Presentation and explicit fences remain with the Wayland producer. An active, empty realm requests freeze after 30 seconds; a mapped window requests thaw. |
 | Protected offers | The adapter publishes an immutable action, short printable display labels, object digest and destination peer fingerprint. Pairing, file export, microphone and sensitive clipboard requests reach the same protected panel. Every request binds the agent connection, realm, complete offer and fresh nonce. The adapter may withdraw before approval. A controller release on the WM-owned panel decides the matching digest on the private channel. Each approved offer dispatches at most once. Cancellation, requester disconnect and expiry discard the intent. Adapters must execute the exact immutable object and peer named in the approval. |
 | Phone-local data | An enrolled phone sends a bounded summary to the opted-in local window adapter. The public status exposes a count. A focused local OTP field requests a one-use challenge, which is delivered to the paired phone. The matching digits return only to that local adapter within 20 seconds. A focus change sends `blur_otp` or opens a new field. The receiving app must recheck its focused field before insertion. |
 
 The repository supplies the bus, session wrapper and enrolled systemd service scheduler. Device-specific BLE/USB transports, remote display codecs and the Waydroid producer that supplies actual surface leases belong to the corresponding adapter integrations.
+
+## Remote Android
+
+Enroll a guest by forwarding its authenticated RV Android Bridge HTTP socket and Synapse media socket over a host-key-verified SSH connection. Keep the bridge listener and authorized ADB transport private to the remote host. Install the upstream scrcpy **server v3.3.4** there. Its required SHA-256 is checked by `xr-synapse-android-host`. Run the host with `ANDROID_SERIAL` selecting that guest, the RVAB Python module available, and `--server`, `--socket`, and `--token-file` pointing at operator-provisioned paths. Place the Unix socket in an owner-only directory and protect the shared token with mode 0600.
+
+The session user provides an owner-only enrollment at `~/.config/xr-synapse/rvab.json`, or selects a private file with `XROS_RVAB_CONFIG`. Its fields are `tunnel_socket` and `media_socket` (absolute local Unix sockets), `peer_digest` (the enrolled peer fingerprint as 64 hexadecimal characters), and `token`. Optional `codec` selects `h264` (default) or `h265`; both ends must support the selected codec. Connection details stay outside the application catalogue.
+
+Enable the guest in **灵犀跨端**. The adapter atomically publishes visible package names, labels and content-addressed PNG icons in its private runtime directory. The Dock's **跨端 → 跨端安卓** grid consumes that manifest. Each launch opens a distinct Android virtual display and a Wayland toplevel. The producer requires a V4L2 decoder with linear NV12 DMA-BUF capture and explicit release timelines. The colour contract is SDR BT.709 limited range. Freezing the realm withdraws the catalogue and closes the streams. The cognitive broker accepts an exact visible label or package through `open_app`; the reply indicates dispatch, while the semantic scene reports mapping.
+
+The RVAB notification listener requires permission on the guest. The broker exposes aggregate new-notification counts. Clipboard autosync is disabled. An RVAB provider without approved clipboard transfer support advertises no clipboard offers.
 
 ## Acceptance
 

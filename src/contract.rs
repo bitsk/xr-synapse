@@ -27,6 +27,7 @@ pub enum Capability {
     Status,
     Schedule,
     RequestGate,
+    OpenApp,
 }
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +52,9 @@ pub enum Request {
         capabilities: BTreeSet<Capability>,
     },
     Status {},
+    OpenApp {
+        app: String,
+    },
     Schedule {
         realm: Realm,
         state: State,
@@ -104,6 +108,7 @@ pub enum Feature {
     Schedule,
     Offers,
     WindowLeases,
+    Launch,
     Notifications,
     Otp,
 }
@@ -112,7 +117,11 @@ impl Feature {
         match self {
             Self::Schedule | Self::Offers => true,
             Self::WindowLeases => realm == Realm::Waydroid,
-            Self::Notifications | Self::Otp => matches!(realm, Realm::Waydroid | Realm::Phone),
+            Self::Launch => realm == Realm::CloudAndroid,
+            Self::Notifications => {
+                matches!(realm, Realm::CloudAndroid | Realm::Waydroid | Realm::Phone)
+            }
+            Self::Otp => matches!(realm, Realm::Waydroid | Realm::Phone),
         }
     }
 }

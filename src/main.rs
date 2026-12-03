@@ -31,7 +31,7 @@ fn inherited(number: &str) -> Result<SeqPacket> {
 fn client(path: &Path) -> Result<()> {
     let socket = SeqPacket::connect(path)?;
     socket.send_nowait(
-        &json!({"op":"hello","version":1,"capabilities":["status","schedule","request_gate"]}),
+        &json!({"op":"hello","version":1,"capabilities":["status","schedule","request_gate","open_app"]}),
     )?;
     let response = socket.recv(3000)?.context("negotiation timed out")?;
     ensure!(response.message["ok"] == true, "negotiation failed");

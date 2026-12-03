@@ -1,0 +1,302 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Serve independent Android displays on an SSH-forwarded private Unix socket."""
+import argparse
+from contextlib import ExitStack
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import signal
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import time
+import threading
+
+SERVER_SHA256 = "8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e"
+
+
+def control(event, size):
+    op = event["op"]
+    if op in ("down", "up", "move", "scroll"):
+        width, height = event["width"], event["height"]
+        if (
+            type(width) is not int
+            or type(height) is not int
+            or (width, height) not in (size, size[::-1])
+        ):
+            raise ValueError("invalid encoded orientation")
+        x, y = event["x"], event["y"]
+        if (
+            type(x) is not int
+            or type(y) is not int
+            or not (0 <= x < width and 0 <= y < height)
+        ):
+            raise ValueError("coordinates outside display")
+        position = struct.pack(">iiHH", x, y, width, height)
+        if op == "scroll":
+            scroll = max(-32768, min(32767, round(event["scroll"] * 2048)))
+            return bytes([3]) + position + struct.pack(">hhI", 0, scroll, 0)
+        return (
+            struct.pack(">BBq", 2, {"down": 0, "up": 1, "move": 2}[op], 0)
+            + position
+            + struct.pack(">HII", 0 if op == "up" else 65535, 0, 0)
+        )
+    raise ValueError("unknown display input")
+
+
+def stop_child(process):
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        process.wait(timeout=3)
+
+
+def focused_editor(adb, display_id):
+    if display_id is None:
+        return False
+    windows = adb("shell", "dumpsys", "window")
+    top = re.search(rb"(?m)^\s*mTopFocusedDisplayId=(\d+)\s*$", windows)
+    if not top or int(top[1]) != display_id:
+        return False
+    activities = adb("shell", "dumpsys", "activity", "activities")
+    section = re.search(
+        rb"(?ms)^Display #" + str(display_id).encode() + rb"\b.*?(?=^Display #|\Z)",
+        activities,
+    )
+    if not section:
+        return False
+    foreground = re.search(
+        rb"topResumedActivity=[^\r\n]*? ([A-Za-z][A-Za-z0-9_.]+)/", section[0]
+    )
+    ime = adb("shell", "dumpsys", "input_method")
+    editor = re.search(rb"(?m)^\s*mCurrentEditorInfo:[^\n]*\n((?:[^\n]*\n){0,8})", ime)
+    return bool(
+        foreground
+        and editor
+        and re.search(
+            rb"\bpackageName=" + re.escape(foreground[1]) + rb"(?=\s|$)", editor[1]
+        )
+    )
+
+
+def stream(conn, package, options, encoding):
+    def adb(*args):
+        return subprocess.check_output(
+            ["adb", *args], timeout=12, stderr=subprocess.DEVNULL
+        )
+
+    session = "%08x" % secrets.randbelow(2**31)
+    jar = "/data/local/tmp/xr-synapse-" + session + ".jar"
+    if not adb("shell", "pm", "path", package).startswith(b"package:"):
+        raise ValueError("application unavailable")
+    with ExitStack() as owned:
+        owned.callback(adb, "shell", "rm", "-f", jar)
+        adb("push", options.server, jar)
+        port = int(adb("forward", "tcp:0", "localabstract:scrcpy_" + session))
+        owned.callback(adb, "forward", "--remove", "tcp:" + str(port))
+        proc = subprocess.Popen(
+            [
+                "adb",
+                "shell",
+                "CLASSPATH=" + jar,
+                "app_process",
+                "/",
+                "com.genymobile.scrcpy.Server",
+                "3.3.4",
+                "scid=" + session,
+                "new_display=960x640/240",
+                "vd_destroy_content=true",
+                "vd_system_decorations=false",
+                "tunnel_forward=true",
+                "send_device_meta=false",
+                "send_frame_meta=false",
+                "send_codec_meta=true",
+                "send_dummy_byte=true",
+                "video_codec=" + encoding,
+                "video_codec_options=color-standard=1,color-range=2,color-transfer=3",
+                "audio=false",
+                "control=true",
+                "clipboard_autosync=false",
+                "cleanup=false",
+                "max_fps=30",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        owned.callback(proc.stdout.close)
+        owned.callback(stop_child, proc)
+        # Only the server that owns this control socket can announce its display.
+        # Drain the rest without publishing guest logs.
+        display_id = None
+
+        def read_server():
+            nonlocal display_id
+            for line in proc.stdout:
+                match = re.search(
+                    rb"New display: [0-9]+x[0-9]+/[0-9]+ \(id=(\d+)\)", line
+                )
+                if match and int(match[1]) > 0:
+                    display_id = int(match[1])
+
+        threading.Thread(target=read_server, daemon=True).start()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and proc.poll() is None:
+            video = socket.create_connection(("localhost", port), timeout=3)
+            if video.recv(1) == b"\0":
+                break
+            video.close()
+            time.sleep(0.08)
+        else:
+            raise RuntimeError("Android virtual display unavailable")
+        owned.enter_context(video)
+        controls = owned.enter_context(
+            socket.create_connection(("localhost", port), timeout=3)
+        )
+        with video.makefile("rb", buffering=0) as raw:
+            header = bytearray()
+            while len(header) < 12:
+                part = raw.read(12 - len(header))
+                if not part:
+                    raise EOFError
+                header.extend(part)
+        codec, width, height = struct.unpack(">4sII", header)
+        if (codec, width, height) != (encoding.encode(), 960, 640):
+            raise ValueError("unexpected Android video format")
+        controls.sendall(bytes([16, len(package)]) + package.encode("ascii"))
+        conn.sendall(f"OK {encoding.upper()} BT709 LIMITED LEFT\n".encode())
+        pending = bytearray()
+        while proc.poll() is None:
+            ready = select.select([conn, video], [], [], 3)[0]
+            if conn in ready:
+                data = conn.recv(8192)
+                if not data:
+                    break
+                pending.extend(data)
+                while b"\n" in pending:
+                    line, _, rest = pending.partition(b"\n")
+                    pending = bytearray(rest)
+                    if len(line) > 24576:
+                        raise ValueError("input too long")
+                    event = json.loads(line)
+                    if event["op"] == "text":
+                        # RVAB's IME targets the focused editor. Check its package
+                        # before transferring text from this application's window.
+                        if (
+                            not isinstance(event["value"], str)
+                            or len(event["value"].encode()) > 4096
+                        ):
+                            raise ValueError("invalid text length")
+                        if not focused_editor(adb, display_id):
+                            continue
+                        from rv_android_bridge.android_agent import AdbAgentClient
+
+                        def shell(command, timeout=8):
+                            return subprocess.check_output(
+                                ["adb", *command],
+                                timeout=timeout,
+                                stderr=subprocess.DEVNULL,
+                            ).decode()
+
+                        reply = AdbAgentClient(shell).commit_text(event["value"])
+                        if reply.get("accepted") is not True:
+                            continue
+                    else:
+                        controls.sendall(control(event, (width, height)))
+                if len(pending) > 24576:
+                    raise ValueError("unterminated input message")
+            if video in ready:
+                data = video.recv(65536)
+                if not data:
+                    break
+                conn.sendall(data)
+
+
+class Session(socketserver.BaseRequestHandler):
+    def handle(self):
+        conn = self.request
+        conn.settimeout(8)
+        try:
+            # Read only this line. No following bytes may be buffered away.
+            with conn.makefile("rb", buffering=0) as header:
+                line = header.readline(1024)
+            if not line.endswith(b"\n"):
+                return
+            request = json.loads(line)
+            if not isinstance(request.get("token"), str) or not hmac.compare_digest(
+                request["token"], self.server.token
+            ):
+                return
+            package = request["package"]
+            if len(package) > 180 or not re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+", package
+            ):
+                return
+            encoding = request["codec"]
+            if encoding not in ("h264", "h265"):
+                return
+            stream(conn, package, self.server.options, encoding)
+        except (
+            OSError,
+            EOFError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ):
+            print("Android display session closed", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", required=True, type=Path)
+    parser.add_argument("--token-file", required=True, type=Path)
+    parser.add_argument("--server", required=True, type=Path)
+    args = parser.parse_args()
+    if hashlib.sha256(args.server.read_bytes()).hexdigest() != SERVER_SHA256:
+        parser.error("scrcpy-server v3.3.4 checksum mismatch")
+    if not os.environ.get("ANDROID_SERIAL"):
+        parser.error("select one authorized guest with ANDROID_SERIAL")
+    directory = args.socket.parent.stat()
+    if directory.st_uid != os.getuid() or directory.st_mode & 0o077:
+        parser.error("private socket directory required")
+    metadata = args.token_file.lstat()
+    if (
+        not args.token_file.is_file()
+        or args.token_file.is_symlink()
+        or metadata.st_uid != os.getuid()
+        or metadata.st_mode & 0o077
+    ):
+        parser.error("private token file required")
+    token = args.token_file.read_text().strip()
+    if len(token) < 32:
+        parser.error("private enrollment token required")
+    os.umask(0o077)
+
+    class Host(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = False
+
+    with Host(str(args.socket), Session) as server:
+        server.options, server.token = args, token
+
+        def shutdown(signum, frame):
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, shutdown)
+        try:
+            server.serve_forever()
+        finally:
+            args.socket.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

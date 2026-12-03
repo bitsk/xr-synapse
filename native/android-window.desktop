@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=跨端安卓
+Exec=/usr/bin/xr-synapse-launch %c
+NoDisplay=true
+X-XR-Backend=wayland

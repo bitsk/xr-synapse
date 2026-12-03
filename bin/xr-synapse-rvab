@@ -1,0 +1,321 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""RV Android Bridge catalogue over an enrolled, user-private SSH stream socket."""
+import argparse
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import shutil
+import socket
+import stat
+import subprocess
+import struct
+import sys
+import tempfile
+import time
+import uuid
+
+
+class Tunnel(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=5)
+        self.path = path
+
+    def connect(self):
+        directory = self.path.parent.stat()
+        if directory.st_uid != os.getuid() or directory.st_mode & 0o077:
+            raise ValueError("tunnel directory is not private")
+        node = self.path.lstat()
+        if node.st_uid != os.getuid() or not stat.S_ISSOCK(node.st_mode):
+            raise ValueError("tunnel socket is unavailable")
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(self.path))
+
+
+class Bridge:
+    def __init__(self, config):
+        fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd) as stream:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or st.st_mode & 0o077
+            ):
+                raise ValueError("private enrollment file required")
+            data = json.loads(stream.read(8193))
+        self.path = Path(data["tunnel_socket"])
+        self.peer = data["peer_digest"]
+        if not self.path.is_absolute() or not re.fullmatch("[0-9a-f]{64}", self.peer):
+            raise ValueError("invalid enrollment")
+        self.headers = {"Content-Type": "application/json"}
+        token = data["token"]
+        if (
+            not isinstance(token, str)
+            or not 32 <= len(token) <= 256
+            or not token.isascii()
+            or not token.isalnum()
+        ):
+            raise ValueError("invalid enrollment token")
+        self.headers["Authorization"] = "Bearer " + token
+
+    def fetch(self, method, route, body=None, limit=1048576):
+        with contextlib.closing(Tunnel(self.path)) as connection:
+            connection.request(method, route, body=body, headers=self.headers)
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise ValueError("bridge request rejected")
+                data = response.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("bridge response too large")
+                return data
+
+    def rpc(self, method):
+        request = dict(
+            version="0.1",
+            type="request",
+            id=uuid.uuid4().hex,
+            method=method,
+            session=None,
+            payload={},
+        )
+        reply = json.loads(self.fetch("POST", "/rpc", json.dumps(request)))
+        if (
+            reply.get("version"),
+            reply.get("type"),
+            reply.get("method"),
+            reply.get("id"),
+        ) != ("0.1", "response", method, request["id"]) or "error" in reply["payload"]:
+            raise ValueError("bridge protocol rejected request")
+        return reply["payload"]
+
+    def identify(self):
+        desc = self.rpc("runtime.describe")
+        if desc["runtime"]["kind"] not in ("waydroid", "adb") or desc["runtime"][
+            "arch"
+        ] in ("unknown", ""):
+            raise ValueError("live Android runtime required")
+        if "android-agent" not in desc["capabilities"]["appRegistry"]:
+            raise ValueError("Android package metadata provider unavailable")
+
+    def catalogue(self):
+        result = {}
+        for app in self.rpc("apps.list")["apps"]:
+            if not app.get("launchable") or app.get("enabled") is False:
+                continue
+            package, label = app["packageName"], app["label"]
+            if (
+                not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+", package)
+                or len(package) > 180
+                or not 0 < len(label) <= 96
+                or not label.isprintable()
+            ):
+                raise ValueError("invalid Android launcher entry")
+            result[package] = (label, app.get("iconHash"))
+            if len(result) > 512:
+                raise ValueError("Android catalogue too large")
+        return result
+
+    def icon(self, package):
+        data = self.fetch("GET", f"/apps/{package}/icon.png", limit=512 * 1024)
+        if (
+            data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            or len(data) < 33
+            or not all(0 < n <= 1024 for n in struct.unpack(">II", data[16:24]))
+        ):
+            raise ValueError("invalid Android application icon")
+        return data
+
+
+def atomic_file(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        try:
+            out.write(data)
+            out.flush()
+            os.replace(out.name, path)
+        finally:
+            Path(out.name).unlink(missing_ok=True)
+
+
+def sync(bridge, directory, previous):
+    rows = []
+    cache = {}
+    for package, (label, version) in bridge.catalogue().items():
+        old = previous.get(package)
+        if version and old and old[0] == version:
+            digest = old[1]
+        else:
+            data = bridge.icon(package)
+            digest = hashlib.sha256(data).hexdigest()
+            path = directory / (digest + ".png")
+            if not path.exists():
+                atomic_file(path, data)
+        rows.append(dict(package=package, label=label, icon=digest))
+        cache[package] = (version, digest)
+        yield
+    hidden_file = (
+        Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        / "xr-synapse/hidden.json"
+    )
+    try:
+        hidden = set(json.loads(hidden_file.read_bytes()))
+    except FileNotFoundError:
+        hidden = set()
+    for row in rows:
+        row["visible"] = row["package"] not in hidden
+    catalogue = json.dumps(rows, ensure_ascii=False).encode()
+    manifest = directory / "apps.json"
+    if not manifest.exists() or manifest.read_bytes() != catalogue:
+        atomic_file(manifest, catalogue)
+    live = {digest + ".png" for _, digest in cache.values()}
+    for f in directory.glob("*.png"):
+        if f.name not in live:
+            f.unlink()
+    return cache
+
+
+def serve(bridge, channel, directory):
+    def send(**msg):
+        channel.sendall(json.dumps(msg).encode())
+
+    send(
+        op="ready",
+        version=1,
+        realm="cloud_android",
+        state="idle",
+        enrolled_peer=bridge.peer,
+        capabilities=["schedule", "launch", "notifications"],
+    )
+    active = False
+    cache = {}
+    pending = None
+    next_check = 0.0
+    seen_notices = None
+    while True:
+        if select.select(
+            [channel],
+            [],
+            [],
+            max(0.0, next_check - time.monotonic()) if active else None,
+        )[0]:
+            packet = channel.recv(4096)
+            if not packet:
+                return
+            msg = json.loads(packet)
+            if msg.get("op") == "open_app":
+                if active and (directory / "apps.json").is_file():
+                    rows = json.loads((directory / "apps.json").read_bytes())
+                    matches = [
+                        r["package"]
+                        for r in rows
+                        if r["visible"] and msg["app"] in (r["package"], r["label"])
+                    ]
+                    if len(matches) == 1:
+                        intent = dict(
+                            intent="launch",
+                            app_id="xr-synapse-" + matches[0] + ".desktop",
+                        )
+                        try:
+                            subprocess.run(
+                                [
+                                    "/usr/bin/xr-shellctl",
+                                    "--request",
+                                    "WindowIntent",
+                                    "--payload",
+                                    json.dumps(intent),
+                                ],
+                                timeout=3,
+                                check=False,
+                                stderr=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                            )
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                continue
+            if msg.get("op") != "schedule" or msg.get("state") not in (
+                "active",
+                "frozen",
+            ):
+                raise ValueError("unexpected broker command")
+            if pending is not None:
+                pending.close()
+                pending = None
+            seen_notices = None
+            if msg["state"] == "frozen":
+                if directory.exists():
+                    shutil.rmtree(directory)
+                cache = {}
+                active = False
+            else:
+                try:
+                    bridge.identify()
+                except (ValueError, OSError, http.client.HTTPException, KeyError):
+                    send(op="failed", request=msg["request"])
+                    continue
+                directory.mkdir(mode=0o700, exist_ok=True)
+                active = True
+                next_check = 0.0
+            send(op="state", request=msg["request"], state=msg["state"])
+        elif active:
+            try:
+                if pending is None:
+                    pending = sync(bridge, directory, cache)
+                next(pending)
+                continue
+            except StopIteration as completed:
+                cache = completed.value
+                pending = None
+                try:
+                    notices = bridge.rpc("notifications.list")["notifications"]
+                    current = {
+                        n["key"] for n in notices[:512] if isinstance(n.get("key"), str)
+                    }
+                    if seen_notices is not None and current - seen_notices:
+                        send(
+                            op="notification",
+                            summary=f"安卓新通知 {len(current - seen_notices)} 条",
+                        )
+                    seen_notices = current
+                except (OSError, ValueError, KeyError, http.client.HTTPException):
+                    seen_notices = None
+            except (ValueError, OSError, KeyError, http.client.HTTPException):
+                shutil.rmtree(directory)
+                cache = {}
+                active = False
+                pending = None
+                send(op="observed", state="idle")
+            next_check = time.monotonic() + 15
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path)
+    parser.add_argument("fd", type=int)
+    args = parser.parse_args()
+    bridge = Bridge(args.config)
+    directory = Path(os.environ["XDG_RUNTIME_DIR"]) / "xr-synapse" / "android-apps"
+
+    def stop(_number, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        with socket.socket(fileno=args.fd) as channel:
+            serve(bridge, channel, directory)
+    finally:
+        if directory.exists():
+            shutil.rmtree(directory)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, ValueError, OSError, http.client.HTTPException):
+        sys.exit("Android bridge transport unavailable")
