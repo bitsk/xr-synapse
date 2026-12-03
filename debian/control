@@ -2,7 +2,7 @@ Source: xr-synapse
 Section: utils
 Priority: optional
 Maintainer: openKylin XR SIG <xr@lists.openkylin.top>
-Build-Depends: debhelper-compat (= 13), cargo, rustc, librust-xr-component-ipc-dev, libwayland-dev, wayland-protocols (>= 1.34), libdrm-dev, libjson-c-dev, libgstreamer-plugins-base1.0-dev (>= 1.24)
+Build-Depends: debhelper-compat (= 13), cargo, rustc, librust-xr-component-ipc-dev, libwayland-dev, libxkbcommon-dev, wayland-protocols (>= 1.34), libdrm-dev, libjson-c-dev, libgstreamer-plugins-base1.0-dev (>= 1.24)
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
 

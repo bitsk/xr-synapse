@@ -2,7 +2,7 @@
 PKG_CONFIG ?= pkg-config
 PROTOCOLS ?= $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
 OUT ?= .
-PACKAGES = wayland-client libdrm gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0 json-c
+PACKAGES = xkbcommon wayland-client libdrm gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0 json-c
 XML = $(PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(PROTOCOLS)/stable/linux-dmabuf/linux-dmabuf-v1.xml $(PROTOCOLS)/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml $(PROTOCOLS)/unstable/text-input/text-input-unstable-v3.xml
 NAMES = $(basename $(notdir $(XML)))
 all: $(OUT)/xr-synapse-window

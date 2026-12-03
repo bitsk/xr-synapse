@@ -25,6 +25,12 @@ SERVER_SHA256 = "8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079
 
 def control(event, size):
     op = event["op"]
+    if op == "key":
+        code, down, meta = event["code"], event["down"], event["meta"]
+        if (type(code) is not int or not 1 <= code <= 123 or type(down) is not bool
+                or type(meta) is not int or meta < 0 or meta & ~0x101003):
+            raise ValueError("invalid display key event")
+        return struct.pack(">BBIII", 0, int(not down), code, 0, meta)
     if op in ("down", "up", "move", "scroll"):
         width, height = event["width"], event["height"]
         if (

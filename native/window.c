@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <xf86drm.h>
+#include <xkbcommon/xkbcommon.h>
 
 struct window {
   struct wl_display *display;
@@ -30,6 +31,9 @@ struct window {
   struct wl_surface *surface;
   struct wl_seat *seat;
   struct wl_pointer *pointer;
+  struct wl_keyboard *keyboard;
+  struct xkb_state *key_state;
+  bool keyboard_focus, held[KEY_MAX + 1];
   struct xdg_wm_base *wm;
   struct zwp_text_input_manager_v3 *input_manager;
   struct zwp_text_input_v3 *input;
@@ -130,8 +134,117 @@ static const struct wl_pointer_listener pointer_events = {.enter = enter,
                                                           .motion = motion,
                                                           .button = button,
                                                           .axis = axis};
+// wl_keyboard sends evdev codes. Android's independent display accepts
+// KeyEvent codes and an explicit meta state, including already latched Caps.
+static const uint16_t android_codes[KEY_MAX + 1] = {
+    [KEY_ESC] = 111,      [KEY_TAB] = 61,        [KEY_BACKSPACE] = 67,
+    [KEY_ENTER] = 66,     [KEY_SPACE] = 62,      [KEY_LEFT] = 21,
+    [KEY_RIGHT] = 22,     [KEY_UP] = 19,         [KEY_DOWN] = 20,
+    [KEY_DELETE] = 112,   [KEY_HOME] = 122,      [KEY_END] = 123,
+    [KEY_LEFTSHIFT] = 59, [KEY_RIGHTSHIFT] = 60, [KEY_CAPSLOCK] = 115,
+    [KEY_LEFTCTRL] = 113, [KEY_RIGHTCTRL] = 114, [KEY_LEFTALT] = 57,
+    [KEY_RIGHTALT] = 58,  [KEY_GRAVE] = 68,      [KEY_MINUS] = 69,
+    [KEY_EQUAL] = 70,     [KEY_LEFTBRACE] = 71,  [KEY_RIGHTBRACE] = 72,
+    [KEY_BACKSLASH] = 73, [KEY_SEMICOLON] = 74,  [KEY_APOSTROPHE] = 75,
+    [KEY_SLASH] = 76,     [KEY_COMMA] = 55,      [KEY_DOT] = 56,
+    [KEY_0] = 7,          [KEY_1] = 8,           [KEY_2] = 9,
+    [KEY_3] = 10,         [KEY_4] = 11,          [KEY_5] = 12,
+    [KEY_6] = 13,         [KEY_7] = 14,          [KEY_8] = 15,
+    [KEY_9] = 16,         [KEY_A] = 29,          [KEY_B] = 30,
+    [KEY_C] = 31,         [KEY_D] = 32,          [KEY_E] = 33,
+    [KEY_F] = 34,         [KEY_G] = 35,          [KEY_H] = 36,
+    [KEY_I] = 37,         [KEY_J] = 38,          [KEY_K] = 39,
+    [KEY_L] = 40,         [KEY_M] = 41,          [KEY_N] = 42,
+    [KEY_O] = 43,         [KEY_P] = 44,          [KEY_Q] = 45,
+    [KEY_R] = 46,         [KEY_S] = 47,          [KEY_T] = 48,
+    [KEY_U] = 49,         [KEY_V] = 50,          [KEY_W] = 51,
+    [KEY_X] = 52,         [KEY_Y] = 53,          [KEY_Z] = 54,
+};
+static void keymap(void *data, struct wl_keyboard *kbd, uint32_t format, int fd,
+                   uint32_t size) {
+  struct window *w = data;
+  struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+  struct xkb_keymap *map = NULL;
+  if (ctx && format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size) {
+    char *bytes = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (bytes != MAP_FAILED) {
+      map = xkb_keymap_new_from_buffer(ctx, bytes, size - 1,
+                                       XKB_KEYMAP_FORMAT_TEXT_V1,
+                                       XKB_KEYMAP_COMPILE_NO_FLAGS);
+      munmap(bytes, size);
+    }
+  }
+  close(fd);
+  xkb_state_unref(w->key_state);
+  w->key_state = map ? xkb_state_new(map) : NULL;
+  xkb_keymap_unref(map);
+  xkb_context_unref(ctx);
+  if (!w->key_state) {
+    fputs("Invalid Wayland keyboard keymap\n", stderr);
+    w->closing = true;
+  }
+}
+static void key_enter(void *data, struct wl_keyboard *kbd, uint32_t serial,
+                      struct wl_surface *surface, struct wl_array *keys) {
+  struct window *w = data;
+  w->keyboard_focus = surface == w->surface;
+}
+static void emit_key(struct window *w, uint32_t key, bool down) {
+  unsigned meta = 0;
+  if (xkb_state_mod_name_is_active(w->key_state, XKB_MOD_NAME_SHIFT,
+                                   XKB_STATE_MODS_EFFECTIVE) > 0)
+    meta |= 1;
+  if (xkb_state_mod_name_is_active(w->key_state, XKB_MOD_NAME_ALT,
+                                   XKB_STATE_MODS_EFFECTIVE) > 0)
+    meta |= 2;
+  if (xkb_state_mod_name_is_active(w->key_state, XKB_MOD_NAME_CTRL,
+                                   XKB_STATE_MODS_EFFECTIVE) > 0)
+    meta |= 0x1000;
+  if (xkb_state_mod_name_is_active(w->key_state, XKB_MOD_NAME_CAPS,
+                                   XKB_STATE_MODS_LOCKED) > 0)
+    meta |= 0x100000;
+  printf("{\"op\":\"key\",\"code\":%u,\"down\":%s,\"meta\":%u}\n",
+         android_codes[key], down ? "true" : "false", meta);
+  fflush(stdout);
+  w->held[key] = down;
+}
+static void key_leave(void *data, struct wl_keyboard *kbd, uint32_t serial,
+                      struct wl_surface *surface) {
+  struct window *w = data;
+  for (unsigned key = 0; key <= KEY_MAX; key++)
+    if (w->held[key] && w->key_state)
+      emit_key(w, key, false);
+  w->keyboard_focus = false;
+}
+static void key_event(void *data, struct wl_keyboard *kbd, uint32_t serial,
+                      uint32_t time, uint32_t key, uint32_t state) {
+  struct window *w = data;
+  if (w->keyboard_focus && w->key_state && key <= KEY_MAX && android_codes[key])
+    emit_key(w, key, state == WL_KEYBOARD_KEY_STATE_PRESSED);
+}
+static void key_modifiers(void *data, struct wl_keyboard *kbd, uint32_t serial,
+                          uint32_t down, uint32_t latched, uint32_t locked,
+                          uint32_t group) {
+  struct window *w = data;
+  if (w->key_state)
+    xkb_state_update_mask(w->key_state, down, latched, locked, 0, 0, group);
+}
+static const struct wl_keyboard_listener key_events = {.keymap = keymap,
+                                                       .enter = key_enter,
+                                                       .leave = key_leave,
+                                                       .key = key_event,
+                                                       .modifiers =
+                                                           key_modifiers};
 static void capabilities(void *d, struct wl_seat *seat, uint32_t caps) {
   struct window *w = d;
+  if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !w->keyboard) {
+    w->keyboard = wl_seat_get_keyboard(seat);
+    wl_keyboard_add_listener(w->keyboard, &key_events, w);
+  } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && w->keyboard) {
+    key_leave(w, w->keyboard, 0, w->surface);
+    wl_keyboard_destroy(w->keyboard);
+    w->keyboard = NULL;
+  }
   if ((caps & WL_SEAT_CAPABILITY_POINTER) && !w->pointer) {
     w->pointer = wl_seat_get_pointer(seat);
     wl_pointer_add_listener(w->pointer, &pointer_events, w);
@@ -467,6 +580,7 @@ int main(int argc, char **argv) {
   gst_object_unref(bus);
   gst_object_unref(sink);
   gst_object_unref(pipe);
+  xkb_state_unref(w.key_state);
   wl_display_disconnect(w.display);
   close(w.drm);
   close(w.wake);
