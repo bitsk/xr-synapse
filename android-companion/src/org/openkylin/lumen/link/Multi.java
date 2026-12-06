@@ -17,6 +17,7 @@ final class Multi implements ServiceConnection {
   final SparseArray<Screen> screens = new SparseArray<>();
   private volatile IDisplays service;
   private boolean binding;
+  volatile String stage = "idle";
   private static final int REQUEST=27;
   private final Shizuku.OnBinderReceivedListener available = this::bind;
   private final Shizuku.OnBinderDeadListener died = this::lost;
@@ -35,7 +36,7 @@ final class Multi implements ServiceConnection {
   Multi(Link link) {
     this.link=link;
     args=new Shizuku.UserServiceArgs(new ComponentName(link,Displays.class)).processNameSuffix("display")
-        .version(1).daemon(false).debuggable(false);
+        .version(4).daemon(false).debuggable(false);
     Shizuku.addRequestPermissionResultListener(grant,main);
     Shizuku.addBinderDeadListener(died,main);
     Shizuku.addBinderReceivedListenerSticky(available,main);
@@ -85,13 +86,18 @@ final class Multi implements ServiceConnection {
   void open(Wire peer,int stream,String pkg) {
     if (!link.owns(peer)) return;
     if (service==null || stream<=0 || screens.size()>=2 || screens.get(stream)!=null
-        || !pkg.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+") || link.getPackageManager().getLaunchIntentForPackage(pkg)==null) {
+        || !pkg.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) {
       link.signal(peer,Wire.msg("op","virtual_closed","stream",stream));
       return;
     }
     Screen screen=new Screen(pkg,peer,stream);
     screens.put(stream,screen);
     try {
+      PackageManager pm=link.getPackageManager();
+      Intent launch=Launchers.forPackage(pm,pkg);
+      if (launch==null || launch.getComponent()==null || !pkg.equals(launch.getComponent().getPackageName())
+          || !launch.resolveActivityInfo(pm,0).exported) throw new IllegalArgumentException("No exported activity");
+      stage="encoder";
       screen.codec=new Avc(Displays.WIDTH,Displays.HEIGHT,new Avc.Output() {
         public void frame(byte[] bytes,boolean config) throws Exception {
           if (!screen.active || !link.owns(peer)) return;
@@ -99,10 +105,12 @@ final class Multi implements ServiceConnection {
         }
         public void failed() { main.post(() -> close(screen)); }
       });
+      stage="allocate";
       screen.display=service.create(pkg,screen.codec.surface);
       if (screen.display<=0) throw new IllegalStateException("Display unavailable");
+      stage="window";
       waitForWindow(screen,0);
-    } catch (Exception denied) { close(screen); }
+    } catch (Exception denied) { stage += "-" + denied.getClass().getSimpleName(); close(screen); }
   }
   private void waitForWindow(Screen s,int attempt) {
     if (screens.get(s.stream)!=s) return;
@@ -114,6 +122,7 @@ final class Multi implements ServiceConnection {
     }
     link.signal(s.peer,Wire.msg("op","virtual_opened","stream",s.stream,"package",s.pkg),() -> {
       if (screens.get(s.stream)!=s || !link.owns(s.peer)) return;
+      stage="streaming";
       s.active=true;
       s.codec.start();
     });

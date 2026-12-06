@@ -23,6 +23,11 @@ import org.json.*;
 
 public final class Link extends Service {
   static volatile Link current;
+  private volatile String networkStage = "idle", networkError = "none";
+  @Override protected void dump(FileDescriptor fd, PrintWriter out, String[] args) {
+    out.println("link online=" + connected() + " auto=" + auto + " stage=" + networkStage
+        + " error=" + networkError + " multi=" + multi.ready() + " displayStage=" + multi.stage);
+  }
   private volatile boolean notices = true;
   private volatile String state = "未连接";
   private volatile boolean stopped;
@@ -132,6 +137,7 @@ public final class Link extends Service {
   @Override
   public int onStartCommand(Intent i, int flags, int seq) {
     if (i == null || "stop".equals(i.getAction())) {
+      if (i != null) getSharedPreferences("link",0).edit().putBoolean("disconnected",true).apply();
       stopSelf();
       return START_NOT_STICKY;
     }
@@ -305,12 +311,14 @@ public final class Link extends Service {
     }
     while (auto && !stopped) {
       try {
+        networkStage = "scan";
         scan();
         for (String k : devices()) {
           Endpoint ep;
           synchronized (this) {
             ep = nearby.get(k);
           }
+          networkStage = "connect";
           try (Wire w = new Wire(ep.wifi, ep.address, ep.link, pin)) {
             w.send(Wire.msg("op", "hello", "battery", battery(), "name", Build.MODEL,"mirror",true,"multiscreen",multi.ready()));
             JSONObject hello = w.read();
@@ -320,10 +328,14 @@ public final class Link extends Service {
             session = w;
             getSharedPreferences("link", 0).edit().putString("name",k).apply();
             inform("头显已连接");
+            networkStage = "catalogue";
             catalogue(w);
+            networkStage = "linked";
+            networkError = "none";
             w.socket.setSoTimeout(20000);
             while (!stopped && session == w) handle(w, w.read());
-          } catch (Exception ignored) {
+          } catch (Exception failure) {
+            networkError = failure.getClass().getSimpleName();
           } finally {
             disconnect();
           }
@@ -346,8 +358,11 @@ public final class Link extends Service {
   private void catalogue(Wire w) throws Exception {
     PackageManager pm = getPackageManager();
     Set<String> seen = new HashSet<>();
-    for (ResolveInfo r : pm.queryIntentActivities(
-             new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)) {
+    List<ResolveInfo> entries = new ArrayList<>(pm.queryIntentActivities(
+        new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0));
+    ResolveInfo files = Launchers.files(pm);
+    if (files != null) entries.add(files);
+    for (ResolveInfo r : entries) {
       String pkg = r.activityInfo.packageName;
       if (!seen.add(pkg) || seen.size() > 384)
         continue;
@@ -373,7 +388,7 @@ public final class Link extends Service {
       case "open":
         String pkg = j.getString("package");
         if (!pkg.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")
-            || getPackageManager().getLaunchIntentForPackage(pkg) == null) {
+            || Launchers.forPackage(getPackageManager(), pkg) == null) {
           if (!pkg.equals("0mirror")) break;
         }
         pendingApp = pkg;
@@ -458,7 +473,7 @@ public final class Link extends Service {
       return;
     }
     if ("0mirror".equals(pkg)) { confirmLaunch(owner,pkg,0); return; }
-    Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+    Intent launch = Launchers.forPackage(getPackageManager(), pkg);
     if (launch == null) return;
     try {
       startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));

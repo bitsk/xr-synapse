@@ -12,7 +12,7 @@
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23"/>
-    <queries><package android:name="moe.shizuku.privileged.api"/><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
+    <queries><package android:name="moe.shizuku.privileged.api"/><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent><intent><action android:name="android.intent.action.VIEW"/><data android:mimeType="vnd.android.document/root"/></intent></queries>
     <application android:label="Lumen Link" android:allowBackup="false" android:usesCleartextTraffic="false" android:theme="@style/LinkTheme">
         <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true"/>
         <provider android:name="rikka.shizuku.ShizukuProvider"
@@ -28,6 +28,9 @@
                 <data android:mimeType="*/*"/>
             </intent-filter>
         </activity>
+        <receiver android:name=".AfterUpdate" android:exported="false"><intent-filter>
+            <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+        </intent-filter></receiver>
         <service android:name=".Link" android:exported="false" android:foregroundServiceType="connectedDevice|mediaProjection"/>
         <service android:name=".Touch" android:label="灵犀投屏控制" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true">
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>

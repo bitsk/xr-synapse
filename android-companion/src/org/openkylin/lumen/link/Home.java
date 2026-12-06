@@ -166,9 +166,11 @@ public final class Home extends Activity {
                 manualDisconnect = false;
               }).show();
         } else if (online) {
+          getSharedPreferences("link",0).edit().putBoolean("disconnected",true).apply();
           manualDisconnect = true;
           stopService(new Intent(this, Link.class));
         } else {
+          getSharedPreferences("link",0).edit().remove("disconnected").apply();
           manualDisconnect = false;
           service("connect");
         }
@@ -240,7 +242,7 @@ public final class Home extends Activity {
     });
     scroll.addView(page);
     setContentView(scroll);
-    manualDisconnect = state != null && state.getBoolean("disconnected");
+    manualDisconnect = getSharedPreferences("link",0).getBoolean("disconnected", false);
   }
   @Override public void onSaveInstanceState(Bundle out) {
     super.onSaveInstanceState(out);
