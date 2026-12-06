@@ -15,5 +15,5 @@ $(OUT)/$(basename $(notdir $(1))).c: $(1)
 	wayland-scanner private-code $$< $$@
 endef
 $(foreach x,$(XML),$(eval $(call protocol,$(x))))
-$(OUT)/xr-synapse-window: window.c $(addprefix $(OUT)/,$(addsuffix .h,$(NAMES)) $(addsuffix .c,$(NAMES)))
+$(OUT)/xr-synapse-window: window.c toolbar.h $(addprefix $(OUT)/,$(addsuffix .h,$(NAMES)) $(addsuffix .c,$(NAMES)))
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter $(CFLAGS) -I$(OUT) $(shell $(PKG_CONFIG) --cflags $(PACKAGES)) window.c $(addprefix $(OUT)/,$(addsuffix .c,$(NAMES))) $(LDFLAGS) $(shell $(PKG_CONFIG) --libs $(PACKAGES)) -o $@

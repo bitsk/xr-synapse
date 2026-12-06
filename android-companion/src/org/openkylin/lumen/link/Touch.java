@@ -27,15 +27,40 @@ public final class Touch extends AccessibilityService {
   public void onInterrupt() {
     pressed = false;
   }
-  void input(Link session, JSONObject msg) {
+  boolean foreground(String pkg) {
     AccessibilityNodeInfo root = getRootInActiveWindow();
-    if (!session.controlling() || getSystemService(KeyguardManager.class).isKeyguardLocked()
-        || root == null || !session.app.equals(String.valueOf(root.getPackageName()))) {
-      pressed = false;
+    return root != null && pkg.contentEquals(String.valueOf(root.getPackageName()));
+  }
+  void input(Link session, JSONObject msg) {
+    if (!session.controlling() || msg==null) return;
+    inputWindow(getRootInActiveWindow(),0,session.app,session.captureWidth,session.captureHeight,msg);
+  }
+  AccessibilityNodeInfo window(int display,String pkg) {
+    if (display<=0) return null;
+    java.util.List<AccessibilityWindowInfo> windows=getWindowsOnAllDisplays().get(display);
+    if (windows==null) return null;
+    for (AccessibilityWindowInfo w : windows) {
+      if (w.getType()!=AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+      AccessibilityNodeInfo root=w.getRoot();
+      if (root!=null && pkg.equals(String.valueOf(root.getPackageName()))) return root;
+      // A different application's topmost surface owns the input.
+      return null;
+    }
+    return null;
+  }
+  void inputDisplay(int display,String pkg,JSONObject msg) {
+    if (display>0) inputWindow(window(display,pkg),display,pkg,Displays.WIDTH,Displays.HEIGHT,msg);
+  }
+  private int pressedDisplay=-1;
+  private void inputWindow(AccessibilityNodeInfo root,int display,String pkg,int cw,int ch,JSONObject msg) {
+    if (getSystemService(KeyguardManager.class).isKeyguardLocked() || root==null ||
+        !pkg.equals(String.valueOf(root.getPackageName()))) {
+      pressed=false;
       return;
     }
     String op = msg.optString("op");
     if (op.equals("nav")) {
+      if (display!=0) return;
       int action;
       switch (msg.optString("action")) {
         case "back":
@@ -57,7 +82,7 @@ public final class Touch extends AccessibilityService {
     AccessibilityNodeInfo field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
     if (op.equals("text") || op.equals("key")) {
       if (field == null || !field.isEditable() || field.isPassword() || !field.isFocused()
-          || !session.app.equals(String.valueOf(field.getPackageName())))
+          || !pkg.equals(String.valueOf(field.getPackageName())))
         return;
       String old = field.getText() == null ? "" : field.getText().toString(),
              value = msg.optString("value", "");
@@ -101,7 +126,6 @@ public final class Touch extends AccessibilityService {
     Rect rect = new Rect();
     root.getBoundsInScreen(rect);
     int vw = msg.optInt("width"), vh = msg.optInt("height");
-    int cw = session.captureWidth, ch = session.captureHeight;
     if (rect.isEmpty() || vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0)
       return;
     float scale = Math.min((float) vw / cw, (float) vh / ch);
@@ -115,6 +139,7 @@ public final class Touch extends AccessibilityService {
     if (op.equals("down")) {
       startX = x;
       startY = y;
+      pressedDisplay=display;
       pressed = true;
       return;
     }
@@ -128,7 +153,7 @@ public final class Touch extends AccessibilityService {
       path.lineTo(x, end);
       duration = 240;
     } else {
-      if (!pressed || !rect.contains((int) startX, (int) startY))
+      if (!pressed || pressedDisplay!=display || !rect.contains((int) startX, (int) startY))
         return;
       pressed = false;
       path.moveTo(startX, startY);
@@ -137,7 +162,7 @@ public final class Touch extends AccessibilityService {
         duration = 250;
       }
     }
-    dispatchGesture(new GestureDescription.Builder()
+    dispatchGesture(new GestureDescription.Builder().setDisplayId(display)
                         .addStroke(new GestureDescription.StrokeDescription(path, 0, duration))
                         .build(),
         null, null);

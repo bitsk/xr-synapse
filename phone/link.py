@@ -22,6 +22,9 @@ import time
 
 from catalog import atomic_file as atomic, publish_catalog
 
+MIRROR_ICON = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAxElEQVR42u2Z0Q2DMAxEwWKHdp4uAkjtAh2kCxQJWIR5YIp2AtQ4caxAn7+T872c/BNX1cGrjrl0ad+fHGa2+VFnBchlPAVESjOv7SWlmdf2lNMP8d5LLK/e1MjtOUbNQ1QC1uZTNKUE8ynah58BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+AvW9wi4rRFq9GuTQb74bMwNkAgvaxmi3lOt1/nrl2Q5BWyL74PxLQpmBRodt6sRb0NK9KwCMNz0cqpr72ezfMalLNPAAAAABJRU5ErkJggg=="
+
+
 MAX_FILE = 8 * 1024 * 1024
 MAX_FRAME = 1024 * 1024
 GROUP = "239.255.42.73"
@@ -136,9 +139,9 @@ async def frame(reader, timeout=20):
     kind, size = struct.unpack(
         "!BI", await asyncio.wait_for(reader.readexactly(5), timeout)
     )
-    check(kind in (1, 2) and 0 < size <= MAX_FRAME)
+    check(kind in (1, 2, 3) and 0 < size <= MAX_FRAME)
     data = await asyncio.wait_for(reader.readexactly(size), 10)
-    return kind, data if kind == 2 else json.loads(data)
+    return kind, json.loads(data) if kind == 1 else data
 
 
 async def receive(reader, timeout=20):
@@ -194,6 +197,8 @@ class Phone:
     def __init__(self, root, config, channel):
         self.root = root
         self.config = config
+        self.device_name = "Android 手机"
+        self.notice_sync = not (config / "notices-off").exists()
         self.channel = channel
         self.loop = asyncio.get_running_loop()
         self.identity = identity(config)
@@ -207,6 +212,11 @@ class Phone:
         self.subnet = None
         self.discovery = self.bootstrap = self.listener = None
         self.session = self.candidate = self.media = None
+        self.virtual = {}
+        self.multi = False
+        self.mirror = False
+        self.next_mirror = 0
+        self.stream_counter = 0
         self.media_ready = None
         self.code = None
         self.until = self.retry = 0
@@ -217,6 +227,7 @@ class Phone:
             if (config / "hidden.json").exists()
             else set()
         )
+        self.file_notices = set()
         self.notices = 0
         self.otp = None
         self.offers = {}
@@ -522,11 +533,19 @@ class Phone:
             self.session = writer
             hello = await receive(reader, 5)
             check(hello["op"] == "hello")
+            self.device_name = (
+                "".join(
+                    c for c in str(hello.get("name", ""))[:48] if c.isprintable()
+                ).strip()
+                or "Android 手机"
+            )
             self.battery = hello["battery"]
+            self.multi = hello.get("multiscreen") is True
+            self.mirror = hello.get("mirror") is True
             self.apps.clear()
             self.directory.mkdir(mode=0o700, exist_ok=True)
             self.event(op="observed", state="active")
-            await send(writer, op="linked")
+            await send(writer, op="linked", notices=self.notice_sync)
 
             async def ping():
                 while True:
@@ -537,7 +556,18 @@ class Phone:
             try:
                 while self.session is writer:
                     kind, msg = await frame(reader)
-                    if kind == 2:
+                    if kind == 3:
+                        check(len(msg) > 4)
+                        stream = self.virtual.get(int.from_bytes(msg[:4], "big"))
+                        if (
+                            stream
+                            and stream[1].done()
+                            and not stream[1].cancelled()
+                            and not stream[0].is_closing()
+                        ):
+                            stream[0].write(msg[4:])
+                            await asyncio.wait_for(stream[0].drain(), 3)
+                    elif kind == 2:
                         if self.media and self.media_ready and self.media_ready.done():
                             self.media.write(msg)
                             await asyncio.wait_for(self.media.drain(), 3)
@@ -551,6 +581,8 @@ class Phone:
         finally:
             if self.session is writer:
                 self.session = None
+                self.set_multi(False)
+                self.mirror = False
                 if self.media:
                     self.media.close()
                 self.battery = None
@@ -566,11 +598,57 @@ class Phone:
                 self.event(op="observed", state="idle")
             writer.close()
 
+    def set_multi(self, enabled):
+        self.multi = enabled
+        if not enabled:
+            for writer, ready, _ in self.virtual.values():
+                if not ready.done():
+                    ready.set_result(False)
+                writer.close()
+
+    async def virtual_window(self, reader, writer, pkg):
+        owner = self.session
+        check(
+            owner
+            and len(self.virtual) < 2
+            and pkg in self.apps
+            and pkg not in self.hidden
+        )
+        self.stream_counter = self.stream_counter % 2147483647 + 1
+        sid = self.stream_counter
+        ready = self.loop.create_future()
+        self.virtual[sid] = writer, ready, pkg
+        try:
+            await send(owner, op="open_virtual", package=pkg, stream=sid)
+            check(await asyncio.wait_for(ready, 12))
+            while self.session is owner and not writer.is_closing():
+                raw = await reader.readline()
+                if not raw:
+                    break
+                check(len(raw) < 16384)
+                event = json.loads(raw)
+                if event.get("op") == "toolbar":
+                    await self.toolbar(event, owner, sid)
+                elif event.get("op") in ("down", "up", "scroll", "key", "text", "nav"):
+                    await send(owner, op="input", stream=sid, event=event)
+        finally:
+            self.virtual.pop(sid, None)
+            if self.session is owner:
+                with contextlib.suppress(*ERRORS):
+                    await send(owner, op="close_virtual", stream=sid)
+
     def publish(self):
         apps = [
             dict(**row, visible=pkg not in self.hidden)
             for pkg, row in sorted(self.apps.items())
         ]
+        if self.mirror:
+            data = base64.b64decode(MIRROR_ICON)
+            digest = sha(data)
+            atomic(self.directory / (digest + ".png"), data)
+            apps.insert(
+                0, dict(package="0mirror", label="手机屏幕", icon=digest, visible=True)
+            )
         atomic(
             self.directory / "apps.json", json.dumps(apps, ensure_ascii=False).encode()
         )
@@ -597,6 +675,40 @@ class Phone:
             self.apps[pkg] = dict(package=pkg, label=label or pkg, icon=digest)
         elif op == "catalogue_end":
             self.publish()
+        elif op == "mirror_start":
+            if self.mirror and not self.media and self.next_mirror <= time.monotonic():
+                self.next_mirror = time.monotonic() + 5
+                with contextlib.suppress(OSError):
+                    intent = json.dumps(
+                        dict(
+                            intent="launch", app_id="xr-synapse-9phone.0mirror.desktop"
+                        )
+                    )
+                    proc = await asyncio.create_subprocess_exec(
+                        "xr-shellctl",
+                        "--socket",
+                        str(self.root.parent / "xr-desktop/shell.sock"),
+                        "--request",
+                        "WindowIntent",
+                        "--payload",
+                        intent,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    self.loop.create_task(proc.wait())
+        elif op == "mode":
+            self.set_multi(msg.get("multiscreen") is True)
+        elif op in ("virtual_opened", "virtual_closed"):
+            stream = self.virtual.get(msg["stream"])
+            if stream:
+                writer, ready, pkg = stream
+                if op == "virtual_closed":
+                    if not ready.done():
+                        ready.set_result(False)
+                    writer.close()
+                elif not ready.done() and msg["package"] == pkg:
+                    writer.write(b"OK H264 BT709 LIMITED LEFT\n")
+                    ready.set_result(True)
         elif op == "opened":
             if (
                 self.media_ready
@@ -613,6 +725,8 @@ class Phone:
             if self.media:
                 self.media.close()
         elif op == "notice":
+            if not self.notice_sync:
+                return
             pkg = msg["package"]
             check(len(pkg) <= 180 and PACKAGE.fullmatch(pkg))
             summary = (
@@ -662,6 +776,10 @@ class Phone:
                     await self.clipboard(bytes(buf).decode())
                 else:
                     self.save_file(item["name"], buf)
+                    if len(self.file_notices) < 4:
+                        task = self.loop.create_task(self.file_arrived(item["name"]))
+                        self.file_notices.add(task)
+                        task.add_done_callback(self.file_notices.discard)
                 await send(
                     self.session, op="received", id=item["id"], sha256=item["sha256"]
                 )
@@ -678,6 +796,37 @@ class Phone:
         elif op == "received":
             check((msg["id"], msg["sha256"]) == self.receipt)
             self.receipt = None
+
+    async def file_arrived(self, name):
+        # libnotify waits for this notification's action id on the user's bus.
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "notify-send",
+                "--app-name=Lumen Link",
+                "--expire-time=15000",
+                "--action=open=打开",
+                "--",
+                "收到手机文件",
+                name,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            output, _ = await asyncio.wait_for(proc.communicate(), 18)
+            if output.strip() == b"open":
+                path = self.downloads / name
+                if path.is_file() and not path.is_symlink():
+                    viewer = await asyncio.create_subprocess_exec(
+                        "xr-files", "--window", str(path)
+                    )
+                    self.loop.create_task(viewer.wait())
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            if proc and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
 
     def save_file(self, name, data):
         self.downloads.mkdir(mode=0o700, exist_ok=True, parents=True)
@@ -771,6 +920,68 @@ class Phone:
             and p.stat().st_size <= MAX_FILE
         )[:128]
 
+    async def outgoing(self, op, j):
+        check(self.session and not self.offers and not self.receipt)
+        if op == "send_file":
+            if "selected" in j:
+                selected = Path(j["selected"])
+                check(selected.is_absolute())
+                parent = selected.parent.resolve(strict=True)
+                relative = parent.relative_to(Path.home().resolve())
+                check(not any(part.startswith(".") for part in relative.parts))
+                path = parent / selected.name
+            else:
+                check(j["name"] in self.files())
+                path = Path.home() / "Downloads" / j["name"]
+            name = path.name
+            with os.fdopen(
+                os.open(
+                    path,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                ),
+                "rb",
+            ) as file:
+                st = os.fstat(file.fileno())
+                check(stat.S_ISREG(st.st_mode) and st.st_size <= MAX_FILE)
+                data = file.read(MAX_FILE + 1)
+            kind = "file"
+        else:
+            data = (await self.clipboard()).encode()
+            name = "头显剪贴板"
+            kind = "clipboard"
+            check(data)
+        item = describe(
+            dict(
+                id=secrets.token_hex(16),
+                kind=kind,
+                name=name,
+                size=len(data),
+                sha256=sha(data),
+            )
+        )
+        self.data_offer("send", item, data)
+
+    async def toolbar(self, event, owner, stream=None):
+        action = event.get("action")
+        if action in ("back", "home", "recent"):
+            message = dict(op="input", event=dict(op="nav", action=action))
+            if stream is not None:
+                message["stream"] = stream
+            await send(owner, **message)
+        elif action == "clipboard":
+            if self.offers or self.receipt:
+                return
+            with contextlib.suppress(*ERRORS):
+                await self.outgoing("send_clipboard", {})
+        elif action == "files" and not (
+            getattr(self, "file_picker", None) and self.file_picker.returncode is None
+        ):
+            with contextlib.suppress(OSError):
+                self.file_picker = await asyncio.create_subprocess_exec(
+                    "xr-files", "--window", str(Path.home() / "Downloads")
+                )
+                self.loop.create_task(self.file_picker.wait())
+
     async def control(self, reader, writer):
         media = False
         try:
@@ -778,10 +989,14 @@ class Phone:
             op = j["op"]
             if op == "media":
                 pkg = j["package"]
+                if self.multi and pkg != "0mirror":
+                    media = True
+                    await self.virtual_window(reader, writer, pkg)
+                    return
                 check(
                     self.session
                     and self.media is None
-                    and pkg in self.apps
+                    and (pkg in self.apps or pkg == "0mirror" and self.mirror)
                     and pkg not in self.hidden
                 )
                 media = True
@@ -796,7 +1011,9 @@ class Phone:
                         break
                     check(len(data) < 16384)
                     event = json.loads(data)
-                    if event.get("op") in ("down", "up", "scroll", "text", "key"):
+                    if event.get("op") == "toolbar":
+                        await self.toolbar(event, self.session)
+                    elif event.get("op") in ("down", "up", "scroll", "text", "key"):
                         await send(self.session, op="input", event=event)
                 return
             if op == "enable":
@@ -813,6 +1030,18 @@ class Phone:
                 self.set_enabled(False)
                 self.certfile.unlink(missing_ok=True)
                 self.event(op="unpaired")
+            elif op == "notifications":
+                check(type(j["enabled"]) is bool)
+                disabled = self.config / "notices-off"
+                if j["enabled"]:
+                    disabled.unlink(missing_ok=True)
+                else:
+                    atomic(disabled, b"1")
+                self.notice_sync = j["enabled"]
+                if self.session:
+                    await send(
+                        self.session, op="notifications", enabled=self.notice_sync
+                    )
             elif op == "visible":
                 pkg = j["package"]
                 check(pkg in self.apps)
@@ -826,35 +1055,7 @@ class Phone:
                 )
                 self.publish()
             elif op in ("send_file", "send_clipboard"):
-                check(self.session and not self.offers and not self.receipt)
-                if op == "send_file":
-                    name = j["name"]
-                    check(name in self.files())
-                    with os.fdopen(
-                        os.open(
-                            Path.home() / "Downloads" / name,
-                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                        ),
-                        "rb",
-                    ) as file:
-                        check(stat.S_ISREG(os.fstat(file.fileno()).st_mode))
-                        data = file.read(MAX_FILE + 1)
-                    kind = "file"
-                else:
-                    data = (await self.clipboard()).encode()
-                    name = "头显剪贴板"
-                    kind = "clipboard"
-                    check(data)
-                item = describe(
-                    dict(
-                        id=secrets.token_hex(16),
-                        kind=kind,
-                        name=name,
-                        size=len(data),
-                        sha256=sha(data),
-                    )
-                )
-                self.data_offer("send", item, data)
+                await self.outgoing(op, j)
             elif op == "nav":
                 check(self.media and j["action"] in ("home", "back", "recent"))
                 await send(
@@ -872,6 +1073,9 @@ class Phone:
                 battery=self.battery,
                 instance=self.tag,
                 notifications=self.notices,
+                multiscreen=self.multi,
+                device_name=self.device_name if self.session else None,
+                notice_sync=self.notice_sync,
                 apps=[
                     dict(package=p, label=a["label"], visible=p not in self.hidden)
                     for p, a in self.apps.items()

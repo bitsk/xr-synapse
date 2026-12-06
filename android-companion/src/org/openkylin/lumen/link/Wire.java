@@ -34,9 +34,11 @@ final class Wire implements Closeable {
   static String fingerprint(X509Certificate c) throws GeneralSecurityException {
     return hex(hash(c.getEncoded()));
   }
-  static JSONObject msg(Object... fields) throws JSONException {
+  static JSONObject msg(Object... fields) {
     JSONObject j = new JSONObject();
-    for (int i = 0; i < fields.length; i += 2) j.put((String) fields[i], fields[i + 1]);
+    try {
+      for (int i = 0; i < fields.length; i += 2) j.put((String) fields[i], fields[i + 1]);
+    } catch (JSONException invalid) { throw new IllegalArgumentException(invalid); }
     return j;
   }
   static KeyStore identity() throws Exception {

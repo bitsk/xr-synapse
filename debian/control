@@ -8,6 +8,6 @@ Rules-Requires-Root: no
 
 Package: xr-synapse
 Architecture: any
-Depends: ${misc:Depends}, ${shlibs:Depends}, python3 (>= 3.11), openssl, python3-dbus, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad | xr-gstreamer-videoparsers
+Depends: ${misc:Depends}, ${shlibs:Depends}, python3 (>= 3.11), openssl, python3-dbus, libnotify-bin, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad | xr-gstreamer-videoparsers
 Description: Lumen local cross-device fusion broker
  Binds realm adapters and protected physical approvals to private local sockets.

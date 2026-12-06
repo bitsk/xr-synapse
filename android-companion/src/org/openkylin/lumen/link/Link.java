@@ -23,6 +23,7 @@ import org.json.*;
 
 public final class Link extends Service {
   static volatile Link current;
+  private volatile boolean notices = true;
   private volatile String state = "未连接";
   private volatile boolean stopped;
   private volatile Wire session, candidate;
@@ -31,8 +32,32 @@ public final class Link extends Service {
                                 tasks = Executors.newSingleThreadExecutor();
   private final Map<String, Endpoint> nearby = new LinkedHashMap<>();
   private final BlockingQueue<String> entered = new ArrayBlockingQueue<>(1);
-  private volatile boolean watching, auto;
+  private volatile boolean watching, auto, pairing;
+  private final java.util.concurrent.atomic.AtomicBoolean scanning = new java.util.concurrent.atomic.AtomicBoolean();
+  static final int MAX_BATCH = 8;
+  private final Deque<Transfer> waiting = new ArrayDeque<>();
+  private boolean sending;
+  String headName() { return getSharedPreferences("link", 0).getString("name", "我的头显"); }
+  boolean projecting() { return projection != null; }
+  boolean pairing() { return pairing; }
   private volatile Projection projection;
+  Multi multi;
+  boolean owns(Wire owner) { return owner!=null && owner==session && !stopped; }
+  void feedback(String text) { inform(text); }
+  void signal(Wire owner,JSONObject message) { signal(owner,message,null); }
+  void signal(Wire owner,JSONObject message,Runnable delivered) {
+    if (!owns(owner)) return;
+    tasks.execute(() -> {
+      if (!owns(owner)) return;
+      try {
+        owner.send(message);
+        if (delivered!=null) ui.post(delivered);
+      } catch (Exception ignored) {}
+    });
+  }
+  void modeChanged() {
+    signal(session, Wire.msg("op","mode","multiscreen",multi!=null && multi.ready()));
+  }
   volatile int captureWidth, captureHeight;
   volatile String app = "";
   private volatile String pendingApp = "", clipboard = null;
@@ -79,6 +104,7 @@ public final class Link extends Service {
   public void onCreate() {
     super.onCreate();
     current = this;
+    multi=new Multi(this);
     getSystemService(NotificationManager.class)
         .createNotificationChannel(new NotificationChannel(
             "connection", "局域网连接", NotificationManager.IMPORTANCE_DEFAULT));
@@ -116,13 +142,15 @@ public final class Link extends Service {
                     : 0));
     switch (i.getAction()) {
       case "discover":
-        if (!connected() && candidate == null)
+        if (!connected() && !pairing && !auto && scanning.compareAndSet(false,true))
           network.execute(() -> {
             try {
               scan();
               inform("发现 " + devices().length + " 台头显");
             } catch (Exception e) {
               inform("请连接同一 Wi-Fi");
+            } finally {
+              scanning.set(false);
             }
           });
         break;
@@ -132,12 +160,21 @@ public final class Link extends Service {
           network.execute(this::reconnect);
         }
         break;
+      case "end_project":
+        endProjection(projection);
+        break;
+      case "share":
+        if (i.getData() != null && "content".equals(i.getData().getScheme()))
+          offerFile(i.getData());
+        break;
       case "project":
         if (!connected() || projection != null)
           break;
         try {
           projection = new Projection(this, i.getParcelableExtra("grant"));
           inform("屏幕共享已开启");
+          if (pendingApp.isEmpty()) signal(session,Wire.msg("op","mirror_start"));
+          else openRequested(appOwner, pendingApp);
         } catch (Exception e) {
           inform("无法开启硬件投屏");
         }
@@ -145,8 +182,8 @@ public final class Link extends Service {
     }
     return START_NOT_STICKY;
   }
-  private synchronized void scan() throws Exception {
-    nearby.clear();
+  private void scan() throws Exception {
+    Map<String,Endpoint> found = new LinkedHashMap<>();
     Set<InetAddress> seen = new HashSet<>();
     ConnectivityManager cm = getSystemService(ConnectivityManager.class);
     for (Network net : cm.getAllNetworks()) {
@@ -164,7 +201,7 @@ public final class Link extends Service {
           ds.send(new DatagramPacket(
               query, query.length, InetAddress.getByName("239.255.42.73"), 38764));
           long end = SystemClock.elapsedRealtime() + 400;
-          while (SystemClock.elapsedRealtime() < end && nearby.size() < 16) {
+          while (SystemClock.elapsedRealtime() < end && found.size() < 16) {
             DatagramPacket reply = new DatagramPacket(new byte[160], 160);
             try {
               ds.receive(reply);
@@ -183,7 +220,7 @@ public final class Link extends Service {
               String tag = meta.getString("instance");
               int port = meta.getInt("link");
               if (tag.matches("[a-f0-9]{6}") && port >= 0 && port <= 65535)
-                nearby.put("Lumen " + tag, new Endpoint(net, reply.getAddress(), 38765, port));
+                found.put("Lumen " + tag, new Endpoint(net, reply.getAddress(), 38765, port));
             } catch (Exception refused) {
               // Other Wi-Fi peers can answer the presence probe.
             }
@@ -191,25 +228,31 @@ public final class Link extends Service {
         }
       }
     }
+    synchronized (this) {
+      nearby.clear();
+      nearby.putAll(found);
+    }
   }
   synchronized String[] devices() {
     return nearby.keySet().toArray(new String[0]);
   }
   void confirm(String digits) {
-    if (candidate != null && digits.matches("[0-9]{6}"))
+    if (pairing && digits.matches("[0-9]{6}"))
       entered.offer(digits);
   }
-  void pair(String label) {
+  void cancelPair() { entered.offer(""); }
+  boolean pair(String label) {
     Endpoint ep;
     synchronized (this) {
       ep = nearby.get(label);
     }
-    if (ep == null || connected() || candidate != null || auto)
-      return;
+    if (ep == null || connected() || pairing || auto)
+      return false;
+    entered.clear();
+    pairing = true;
     network.execute(() -> {
       try (Wire w = new Wire(ep.wifi, ep.address, ep.pair, null)) {
         candidate = w;
-        entered.clear();
         byte[] nonce = new byte[32];
         new SecureRandom().nextBytes(nonce);
         byte[] binding =
@@ -238,18 +281,20 @@ public final class Link extends Service {
         inform("请在头显批准手机配对");
         if (!"paired".equals(w.read().getString("op")))
           throw new IOException();
-        getSharedPreferences("link", 0).edit().putString("head", w.remote).commit();
+        getSharedPreferences("link", 0).edit().putString("head", w.remote).putString("name", label).commit();
         inform("配对已完成");
         auto = true;
       } catch (Exception e) {
         inform("配对未完成");
       } finally {
+        pairing = false;
         candidate = null;
         entered.clear();
       }
       if (auto)
         reconnect();
     });
+    return true;
   }
   private void reconnect() {
     String pin = getSharedPreferences("link", 0).getString("head", null);
@@ -267,10 +312,13 @@ public final class Link extends Service {
             ep = nearby.get(k);
           }
           try (Wire w = new Wire(ep.wifi, ep.address, ep.link, pin)) {
-            w.send(Wire.msg("op", "hello", "battery", battery()));
-            if (!"linked".equals(w.read().getString("op")))
+            w.send(Wire.msg("op", "hello", "battery", battery(), "name", Build.MODEL,"mirror",true,"multiscreen",multi.ready()));
+            JSONObject hello = w.read();
+            notices = hello.optBoolean("notices", true);
+            if (!"linked".equals(hello.getString("op")))
               continue;
             session = w;
+            getSharedPreferences("link", 0).edit().putString("name",k).apply();
             inform("头显已连接");
             catalogue(w);
             w.socket.setSoTimeout(20000);
@@ -325,29 +373,60 @@ public final class Link extends Service {
       case "open":
         String pkg = j.getString("package");
         if (!pkg.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")
-            || getPackageManager().getLaunchIntentForPackage(pkg) == null)
-          break;
+            || getPackageManager().getLaunchIntentForPackage(pkg) == null) {
+          if (!pkg.equals("0mirror")) break;
+        }
         pendingApp = pkg;
         appOwner = w;
-        inform("头显请求共享应用，请在手机中确认");
+        ui.post(() -> openRequested(w, pkg));
         break;
+      case "open_virtual": {
+        int stream=j.getInt("stream");
+        String target=j.getString("package");
+        ui.post(() -> multi.open(w,stream,target));
+        break;
+      }
+      case "close_virtual": {
+        int stream=j.getInt("stream");
+        ui.post(() -> multi.close(w,stream));
+        break;
+      }
       case "stop_video":
         ui.post(() -> endProjection(projection));
         break;
       case "input":
+        if (j.has("stream")) {
+          int stream=j.getInt("stream");
+          ui.post(() -> multi.input(w,stream,j.optJSONObject("event")));
+          break;
+        }
         if (controlling() && Touch.active != null)
           ui.post(() -> {
             if (session == w && Touch.active != null)
               Touch.active.input(this, j.optJSONObject("event"));
           });
         break;
+      case "notifications":
+        notices = j.getBoolean("enabled");
+        break;
       case "otp_request":
         otpChallenge = j.getString("challenge");
         otpExpiry = SystemClock.elapsedRealtime() + 18000;
-        inform("头显请求验证码，点开伴侣选择通知");
+        prompt("otp", "头显请求验证码", "选择通知");
         break;
       case "approved":
         sendOffer(w, j);
+        break;
+      case "received":
+        synchronized (this) {
+          if (offer != null && sending && offer.id.equals(j.optString("id"))
+              && offer.digest.equals(j.optString("sha256"))) {
+            offer = null;
+            sending = false;
+            inform("已送达头显");
+            advance(w);
+          }
+        }
         break;
       case "begin":
         beginIncoming(j);
@@ -367,41 +446,51 @@ public final class Link extends Service {
         break;
     }
   }
-  void launchRequested(Home activity) {
-    String pkg = pendingApp;
-    Wire w = appOwner;
-    if (pkg.isEmpty() || w != session || w == null)
+  private void openRequested(Wire owner, String pkg) {
+    if (owner == null || owner != session || pkg.isEmpty() || !pkg.equals(pendingApp))
       return;
+    if (projection == null) {
+      inform("请开启投屏到头显");
+      return;
+    }
+    if (getSystemService(KeyguardManager.class).isKeyguardLocked()) {
+      inform("请先解锁手机");
+      return;
+    }
+    if ("0mirror".equals(pkg)) { confirmLaunch(owner,pkg,0); return; }
     Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
-    if (launch == null)
+    if (launch == null) return;
+    try {
+      startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+    } catch (SecurityException denied) {
+      inform("系统未允许在后台打开应用");
       return;
-    new AlertDialog.Builder(activity)
-        .setTitle("在头显中操作此应用？")
-        .setMessage(getPackageManager().getApplicationLabel(
-            launch.resolveActivityInfo(getPackageManager(), 0).applicationInfo))
-        .setNegativeButton("取消", null)
-        .setPositiveButton("打开",
-            (dialog, which) -> {
-              if (session != w || !pkg.equals(pendingApp))
-                return;
-              app = pkg;
-              pendingApp = "";
-              watching = true;
-              activity.startActivity(launch);
-              tasks.execute(() -> {
-                try {
-                  synchronized (headers) {
-                    w.send(Wire.msg("op", "opened", "package", pkg));
-                    for (byte[] b : headers) w.send(2, b);
-                  }
-                  Projection p = projection;
-                  if (p != null)
-                    p.keyframe();
-                } catch (Exception ignored) {
-                }
-              });
-            })
-        .show();
+    }
+    // Android may silently deny background activity launches. Acknowledge only a
+    // matching foreground window when the user enabled the accessibility service.
+    confirmLaunch(owner, pkg, 0);
+  }
+  private void confirmLaunch(Wire owner, String pkg, int attempt) {
+    if (owner != session || projection == null || !pkg.equals(pendingApp)) return;
+    if (!"0mirror".equals(pkg) && Touch.active != null && !Touch.active.foreground(pkg)) {
+      if (attempt < 25) ui.postDelayed(() -> confirmLaunch(owner,pkg,attempt+1), 160);
+      else inform("应用尚未打开，请检查后台启动权限");
+      return;
+    }
+    pendingApp = "";
+    app = pkg;
+    tasks.execute(() -> {
+      try {
+        synchronized (headers) {
+          if (session != owner || projection == null || !pkg.equals(app)) return;
+          owner.send(Wire.msg("op", "opened", "package", pkg));
+          for (byte[] b : headers) owner.send(2, b);
+          watching = true;
+        }
+        Projection p = projection;
+        if (p != null) p.keyframe();
+      } catch (Exception ignored) {}
+    });
   }
   void video(byte[] bytes, boolean config) throws Exception {
     synchronized (headers) {
@@ -416,6 +505,7 @@ public final class Link extends Service {
     }
   }
   void notice(String pkg, String text) {
+    if (!notices) return;
     Wire w = session;
     if (w == null)
       return;
@@ -434,7 +524,7 @@ public final class Link extends Service {
   void offerText(String value) {
     byte[] data = value.getBytes(StandardCharsets.UTF_8);
     if (data.length > 0 && data.length <= 16384)
-      queueOffer("clipboard", "文本", data);
+      queueOffer(session, "clipboard", "文本", data);
   }
   void offerFile(Uri uri) {
     Wire w = session;
@@ -456,14 +546,13 @@ public final class Link extends Service {
           out.write(block, 0, n);
         }
         if (session == w)
-          queueOffer("file", name, out.toByteArray());
+          queueOffer(w, "file", name, out.toByteArray());
       } catch (Exception e) {
         inform("文件不可读取或超过 8 MiB");
       }
     });
   }
-  private void queueOffer(String kind, String name, byte[] data) {
-    Wire w = session;
+  private void queueOffer(Wire w, String kind, String name, byte[] data) {
     if (w == null)
       return;
     tasks.execute(() -> {
@@ -478,13 +567,38 @@ public final class Link extends Service {
         t.id = UUID.randomUUID().toString();
         t.digest = Wire.hex(Wire.hash(data));
         synchronized (this) {
-          offer = t;
+          if (session != w) return;
+          if (waiting.size() + (offer == null ? 0 : 1) >= MAX_BATCH) {
+            inform("发送队列已满");
+            return;
+          }
+          waiting.addLast(t);
+          advance(w);
         }
-        w.send(describe("offer", t));
-        inform("等待头显审批");
+
       } catch (Exception ignored) {
       }
     });
+  }
+  private synchronized void advance(Wire w) throws Exception {
+    if (w != session || offer != null || waiting.isEmpty()) return;
+    Transfer next = waiting.removeFirst();
+    offer = next;
+    next.expires = SystemClock.elapsedRealtime() + 90000;
+    w.send(describe("offer", next));
+    inform("等待头显审批");
+    ui.postDelayed(() -> {
+      if (stopped) return;
+      tasks.execute(() -> {
+        synchronized (this) {
+          if (session != w || offer != next) return;
+          offer = null;
+          sending = false;
+          inform("发送未获确认");
+          try { advance(w); } catch (Exception ignored) {}
+        }
+      });
+    },90000);
   }
   private JSONObject describe(String op, Transfer t) throws JSONException {
     return Wire.msg(
@@ -494,10 +608,10 @@ public final class Link extends Service {
     Transfer t;
     synchronized (this) {
       t = offer;
-      if (t == null || !t.id.equals(j.getString("id")) || !t.digest.equals(j.getString("sha256"))
+      if (t == null || sending || !t.id.equals(j.getString("id")) || !t.digest.equals(j.getString("sha256"))
           || t.expires < SystemClock.elapsedRealtime())
         return;
-      offer = null;
+      sending = true;
     }
     w.send(describe("begin", t));
     for (int i = 0; i < t.size; i += 32768)
@@ -560,7 +674,7 @@ public final class Link extends Service {
       throw new IOException();
     if (t.kind.equals("clipboard")) {
       clipboard = new String(data, StandardCharsets.UTF_8);
-      inform("已审批的剪贴板文本可接收");
+      prompt("copy", "头显发来剪贴板文本", "点按复制");
     } else {
       ContentValues v = new ContentValues();
       v.put(MediaStore.Downloads.DISPLAY_NAME, t.name);
@@ -599,7 +713,15 @@ public final class Link extends Service {
       }
     });
   }
-  void takeClipboard(Home a) {
+  private void prompt(String action, String title, String label) {
+    Intent intent = new Intent(this,Home.class).setAction(action).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    PendingIntent open = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
+    getSystemService(NotificationManager.class).notify(action, 3,
+        new Notification.Builder(this,"connection").setSmallIcon(android.R.drawable.ic_dialog_info)
+          .setContentTitle(title).setContentText(label).setContentIntent(open)
+          .setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).build());
+  }
+  synchronized void takeClipboard(Home a) {
     String v = clipboard;
     clipboard = null;
     if (v != null)
@@ -642,16 +764,24 @@ public final class Link extends Service {
     watching = false;
     app = "";
     pendingApp = "";
+    ui.post(() -> multi.clear());
     clipboard = null;
     otpChallenge = null;
     receivedTransfers.clear();
     incoming = null;
-    offer = null;
+    synchronized (this) {
+      waiting.clear();
+      sending = false;
+      offer = null;
+    }
+    getSystemService(NotificationManager.class).cancel("copy",3);
+    getSystemService(NotificationManager.class).cancel("otp",3);
     endProjection(projection);
   }
   @Override
   public void onDestroy() {
     stopped = true;
+    multi.destroy();
     auto = false;
     try {
       if (candidate != null)

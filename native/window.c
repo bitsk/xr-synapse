@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // A Wayland window owns one encoded Android display. Decoder buffers remain
 // in the capture pool until the compositor signals their release timeline.
+#define _GNU_SOURCE
 #include "linux-dmabuf-v1.h"
 #include "linux-drm-syncobj-v1.h"
 #include "text-input-unstable-v3.h"
@@ -29,6 +30,13 @@ struct window {
   struct wl_display *display;
   struct wl_compositor *compositor;
   struct wl_surface *surface;
+  struct wl_shm *shm;
+  struct wl_subcompositor *subcompositor;
+  struct wl_surface *bar;
+  struct wl_subsurface *bar_role;
+  struct wl_buffer *bar_buffer;
+  bool over_bar, rotated;
+  int bar_press;
   struct wl_seat *seat;
   struct wl_pointer *pointer;
   struct wl_keyboard *keyboard;
@@ -47,6 +55,8 @@ struct window {
   int drm, wake;
   unsigned width, height, submitted, released;
 };
+#include "toolbar.h"
+
 static void wake_main(struct window *w) {
   uint64_t one = 1;
   if (write(w->wake, &one, sizeof one) < 0 && errno != EAGAIN)
@@ -87,8 +97,8 @@ static const struct xdg_toplevel_listener top_events = {.configure = resized,
 static void pointer_event(struct window *w, const char *event, double scroll) {
   if (!w->pointed || !w->width || !w->height)
     return;
-  int x = CLAMP((int)w->x, 0, (int)w->width - 1),
-      y = CLAMP((int)w->y, 0, (int)w->height - 1);
+  int x=CLAMP((int)(w->rotated ? w->width-1-w->y : w->x),0,(int)w->width-1),
+      y=CLAMP((int)(w->rotated ? w->x : w->y),0,(int)w->height-1);
   printf("{\"op\":\"%s\",\"x\":%d,\"y\":%d,\"width\":%u,\"height\":%u,\"scroll\":%.4f}\n",
          event, x, y, w->width, w->height, scroll);
   fflush(stdout);
@@ -96,6 +106,7 @@ static void pointer_event(struct window *w, const char *event, double scroll) {
 static void enter(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
   struct window *w = d;
+  w->over_bar = (w->bar && s==w->bar);
   w->pointed = (s == w->surface);
   w->x = wl_fixed_to_double(x);
   w->y = wl_fixed_to_double(y);
@@ -106,6 +117,8 @@ static void leave(void *d, struct wl_pointer *p, uint32_t serial,
   if (w->down)
     pointer_event(w, "up", 0);
   w->pointed = false;
+  w->over_bar=false;
+  w->bar_press=-1;
   w->down = false;
 }
 static void motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x,
@@ -119,6 +132,7 @@ static void motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x,
 static void button(void *d, struct wl_pointer *p, uint32_t serial,
                    uint32_t time, uint32_t key, uint32_t state) {
   struct window *w = d;
+  if (key==BTN_LEFT && w->over_bar) {bar_button(w,state); return;}
   if (key != BTN_LEFT || !w->pointed)
     return;
   w->down = state == WL_POINTER_BUTTON_STATE_PRESSED;
@@ -330,6 +344,8 @@ static void global(void *d, struct wl_registry *r, uint32_t id,
   if (!strcmp(name, #iface) && version >= ver)                                 \
   w->member = wl_registry_bind(r, id, &iface##_interface, ver)
   BIND(compositor, wl_compositor, 4);
+  BIND(shm,wl_shm,1);
+  BIND(subcompositor,wl_subcompositor,1);
   BIND(wm, xdg_wm_base, 1);
   BIND(buffers, zwp_linux_dmabuf_v1, 4);
   BIND(sync_manager, wp_linux_drm_syncobj_manager_v1, 1);
@@ -439,6 +455,8 @@ static bool submit(struct window *w, GstSample *sample) {
   wp_linux_drm_syncobj_surface_v1_set_acquire_point(w->sync, timeline, 0, 1);
   wp_linux_drm_syncobj_surface_v1_set_release_point(w->sync, timeline, 0, 2);
   wp_linux_drm_syncobj_timeline_v1_destroy(timeline);
+  if (w->width!=(unsigned)m->width || w->height!=(unsigned)m->height)
+    position_bar(w,w->rotated ? m->height : m->width,w->rotated ? m->width : m->height);
   wl_surface_attach(w->surface, buffer, 0, 0);
   wl_surface_damage_buffer(w->surface, 0, 0, m->width, m->height);
   wl_surface_commit(w->surface);
@@ -491,6 +509,9 @@ int main(int argc, char **argv) {
   xdg_toplevel_add_listener(top, &top_events, &w);
   xdg_toplevel_set_app_id(top, argv[1]);
   xdg_toplevel_set_title(top, argv[2]);
+  if (g_str_has_prefix(argv[1],"xr-synapse-9phone.") &&
+      (!w.shm || !w.subcompositor || !create_bar(&w))) return 1;
+  w.bar_press=-1;
   wl_surface_commit(w.surface);
   while (!w.configured && !w.closing)
     if (wl_display_dispatch(w.display) < 0)
@@ -572,6 +593,11 @@ int main(int argc, char **argv) {
   gst_element_set_state(pipe, GST_STATE_NULL);
   wl_surface_attach(w.surface, NULL, 0, 0);
   wl_surface_commit(w.surface);
+  if (w.bar) {
+    wl_subsurface_destroy(w.bar_role);
+    wl_surface_destroy(w.bar);
+    wl_buffer_destroy(w.bar_buffer);
+  }
   xdg_toplevel_destroy(top);
   xdg_surface_destroy(s);
   wl_surface_destroy(w.surface);

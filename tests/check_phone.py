@@ -132,7 +132,7 @@ class Endpoint(unittest.IsolatedAsyncioTestCase):
                 w.close()
         r, w = await self.connect(self.phone.listener, self.mobile)
         await send(w, op="hello", battery=88)
-        self.assertEqual(await receive(r), {"op": "linked"})
+        self.assertEqual(await receive(r), {"op": "linked", "notices": True})
         await send(w, op="notice", package="org.example.notifications", summary="Test")
         data = "Lumen 文件".encode()
         item = describe(
@@ -274,6 +274,53 @@ class Endpoint(unittest.IsolatedAsyncioTestCase):
             self.gate.send(json.dumps(decision).encode())
             with self.assertRaises(TimeoutError):
                 await receive(r, 0.1)
+        w.close()
+        await w.wait_closed()
+
+    async def test_two_streams_are_isolated_and_permission_loss_closes_both(self):
+        import struct
+
+        await self.enroll()
+        r, w = await self.connect(self.phone.listener, self.mobile)
+        await send(w, op="hello", battery=60, multiscreen=True, mirror=True)
+        self.assertEqual((await receive(r))["op"], "linked")
+        apps = ["org.example.notes", "org.example.files"]
+        self.phone.apps = {
+            pkg: dict(package=pkg, label=pkg, icon="0" * 64) for pkg in apps
+        }
+        server = await asyncio.start_unix_server(
+            self.phone.control, path=self.root / "media-test.sock"
+        )
+        async with server:
+            clients = []
+            for pkg in apps:
+                reader, writer = await asyncio.open_unix_connection(
+                    self.root / "media-test.sock"
+                )
+                writer.write(json.dumps(dict(op="media", package=pkg)).encode() + b"\n")
+                req = await receive(r)
+                self.assertEqual((req["op"], req["package"]), ("open_virtual", pkg))
+                sid = req["stream"]
+                await send(w, op="virtual_opened", stream=sid, package=pkg)
+                self.assertEqual(
+                    await reader.readline(), b"OK H264 BT709 LIMITED LEFT\n"
+                )
+                clients.append((reader, writer, sid))
+            self.assertNotEqual(clients[0][2], clients[1][2])
+            for reader, writer, sid in reversed(clients):
+                body = struct.pack("!I", sid) + bytes([sid])
+                w.write(struct.pack("!BI", 3, len(body)) + body)
+                self.assertEqual(
+                    await asyncio.wait_for(reader.readexactly(1), 1), bytes([sid])
+                )
+                writer.write(b'{"op":"text","value":"sample"}\n')
+                self.assertEqual((await receive(r))["stream"], sid)
+            await send(w, op="mode", multiscreen=False)
+            for reader, writer, _ in clients:
+                self.assertEqual(await asyncio.wait_for(reader.read(1), 1), b"")
+                writer.close()
+                await writer.wait_closed()
+            self.assertFalse(self.phone.multi)
         w.close()
         await w.wait_closed()
 

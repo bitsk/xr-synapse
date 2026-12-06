@@ -1,3 +1,9 @@
+xr-synapse (1.0.0~lumen5) unstable; urgency=medium
+
+  * Add consumer phone casting, approved sharing and per-display media sessions.
+
+ -- bits <bigbits@hackx.cc>  Thu, 01 Jan 1970 00:00:00 +0000
+
 xr-synapse (1.0.0~lumen4) unstable; urgency=medium
 
   * Add the consent-gated Wi-Fi phone adapter and Android companion.

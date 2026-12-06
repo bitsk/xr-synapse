@@ -16,11 +16,35 @@ mkdir -p "$out"
 work=$(mktemp -d "$out/apk.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/classes" "$work/dex"
+# Seed once on the build host. Subsequent builds need only the verified cache.
+zxing="$out/deps/zxing-core-3.5.3.jar"
+if ! test -f "$zxing"; then
+  mkdir -p "$out/deps"
+  curl -fLsS https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar -o "$work/core.jar"
+  echo "8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82  $work/core.jar" | sha256sum -c --status
+  mv "$work/core.jar" "$zxing"
+fi
+echo "8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82  $zxing" | sha256sum -c --status
+libraries=("$zxing")
+while read -r hash module; do
+  aar="$out/deps/$module-13.1.5.aar"
+  if ! test -f "$aar"; then
+    curl -fLsS "https://repo.maven.apache.org/maven2/dev/rikka/shizuku/$module/13.1.5/$module-13.1.5.aar" -o "$work/dependency.aar"
+    echo "$hash  $work/dependency.aar" | sha256sum -c --status
+    mv "$work/dependency.aar" "$aar"
+  fi
+  echo "$hash  $aar" | sha256sum -c --status
+  unzip -p "$aar" classes.jar > "$work/$module.jar"
+  libraries+=("$work/$module.jar")
+done < "$src/shizuku.sha256"
+classpath=$(IFS=:; echo "${libraries[*]}")
+mkdir "$work/generated"
+"$bt/aidl" -I"$src/aidl" -p"$sdk/platforms/android-36/framework.aidl" -o"$work/generated" "$src/aidl/org/openkylin/lumen/link/IDisplays.aidl"
 "$bt/aapt2" compile --dir "$src/res" -o "$work/res.zip"
-"$bt/aapt2" link -I "$jar" --manifest "$src/AndroidManifest.xml" -o "$work/app.apk" "$work/res.zip"
-javac -encoding UTF-8 --release 11 -classpath "$jar" -d "$work/classes" "$src"/src/org/openkylin/lumen/link/*.java
+"$bt/aapt2" link -I "$jar" -A "$src/assets" --manifest "$src/AndroidManifest.xml" -o "$work/app.apk" "$work/res.zip"
+javac -encoding UTF-8 --release 11 -classpath "$jar:$classpath" -d "$work/classes" "$src"/src/org/openkylin/lumen/link/*.java "$work"/generated/org/openkylin/lumen/link/*.java
 jar cf "$work/app.jar" -C "$work/classes" .
-"$bt/d8" --lib "$jar" --min-api 30 --output "$work/dex" "$work/app.jar"
+"$bt/d8" --lib "$jar" --min-api 30 --output "$work/dex" "$work/app.jar" "${libraries[@]}"
 (cd "$work/dex" && zip -q -0 "$work/app.apk" classes.dex)
 "$bt/zipalign" -f 4 "$work/app.apk" "$work/aligned.apk"
 "$bt/apksigner" sign --ks "${LINK_KEYSTORE:?set LINK_KEYSTORE}" --ks-pass env:LINK_KEY_PASSWORD --out "$work/signed.apk" "$work/aligned.apk"
