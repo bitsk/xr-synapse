@@ -189,6 +189,94 @@ class Endpoint(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(r.read(1), 3), b"")
         w.close()
 
+    async def test_clipboard_round_trip(self):
+        # Match the compositor's capability and generation checks on both operations.
+        desktop = self.base / "xr-desktop"
+        desktop.mkdir()
+        loop = asyncio.get_running_loop()
+        text = "Clipboard 中文"
+        generation = dict(
+            session_generation="s", component_generation="g", component_id="42"
+        )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as wm:
+            wm.bind(str(desktop / "shell.sock"))
+            wm.listen()
+            wm.setblocking(False)
+
+            async def compositor():
+                for kind in ["GetClipboard", "ClipboardSet"]:
+                    conn, _ = await loop.sock_accept(wm)
+                    with conn:
+                        first = json.loads(await loop.sock_recv(conn, 65536))
+                        self.assertEqual(
+                            set(first["payload"]["required_capabilities"]),
+                            {"core.v1", "clipboard.v1"},
+                        )
+                        await loop.sock_sendall(
+                            conn,
+                            json.dumps(
+                                dict(type="Welcome", request_id="1", payload=generation)
+                            ).encode(),
+                        )
+                        req = json.loads(await loop.sock_recv(conn, 65536))
+                        self.assertEqual(req["type"], kind)
+                        self.assertEqual({k: req[k] for k in generation}, generation)
+                        if kind == "ClipboardSet":
+                            self.assertEqual(req["payload"]["text"], text)
+                        await loop.sock_sendall(
+                            conn,
+                            json.dumps(
+                                dict(
+                                    type="ClipboardChanged"
+                                    if kind == "GetClipboard"
+                                    else "IntentAccepted",
+                                    request_id="2",
+                                    payload=dict(text=text),
+                                )
+                            ).encode(),
+                        )
+
+            async def client():
+                self.assertEqual(await self.phone.clipboard(), text)
+                await self.phone.clipboard(text)
+
+            await asyncio.wait_for(asyncio.gather(compositor(), client()), 4)
+
+    async def test_outbound_files_and_clipboard_use_approved_bytes(self):
+        await self.enroll()
+        r, w = await self.connect(self.phone.listener, self.mobile)
+        await send(w, op="hello", battery=70)
+        await receive(r)
+        for kind, body in [
+            ("clipboard", "本机确认".encode()),
+            ("file", bytes(range(256)) * 130),
+        ]:
+            item = describe(
+                dict(
+                    id=kind, name="sample", kind=kind, size=len(body), sha256=sha(body)
+                )
+            )
+            self.phone.data_offer("send", item, body)
+            with self.assertRaises(TimeoutError):
+                await receive(r, 0.1)
+            decision = await self.decision(True)
+            self.assertEqual(await receive(r), dict(op="begin", **item))
+            output = bytearray()
+            while True:
+                block = await receive(r)
+                self.assertEqual(block["id"], kind)
+                if block["op"] == "finish":
+                    break
+                self.assertEqual(block["op"], "chunk")
+                output.extend(base64.b64decode(block["data"], validate=True))
+            self.assertEqual(bytes(output), body)
+            await send(w, op="received", id=kind, sha256=sha(output))
+            self.gate.send(json.dumps(decision).encode())
+            with self.assertRaises(TimeoutError):
+                await receive(r, 0.1)
+        w.close()
+        await w.wait_closed()
+
     async def test_catalogue_coexistence(self):
         pkg = "org.example.notes"
         digest = sha(b"icon")

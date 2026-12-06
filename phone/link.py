@@ -733,7 +733,7 @@ class Phone:
                         protocol_minor=0,
                         endpoint="phone-clipboard",
                         role="shell_chrome",
-                        required_capabilities=[],
+                        required_capabilities=["core.v1", "clipboard.v1"],
                         optional_capabilities=[],
                     ),
                 )
@@ -751,7 +751,9 @@ class Phone:
                             "component_id",
                         )
                     },
-                    payload={} if text is None else {"text": text},
+                    payload={}
+                    if text is None
+                    else {"mime_type": "text/plain;charset=utf-8", "text": text},
                 )
             )
             return reply["payload"].get("text", "")
