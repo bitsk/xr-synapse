@@ -18,7 +18,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class Wire implements Closeable {
-  static final String ALIAS = "lumen-link-identity";
+  static final String ALIAS = "lumen-link-tls-identity";
   final SSLSocket socket;
   final String remote, local;
   private final DataInputStream input;
@@ -48,7 +48,9 @@ final class Wire implements Closeable {
                        .Builder(ALIAS, KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
                        .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
                        .setCertificateSubject(new X500Principal("CN=Lumen Link"))
-                       .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384)
+                       // Conscrypt signs the TLS transcript digest using NONEwithECDSA.
+                       .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256,
+                           KeyProperties.DIGEST_SHA384)
                        .build());
       g.generateKeyPair();
     }
