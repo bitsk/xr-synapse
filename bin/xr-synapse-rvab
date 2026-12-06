@@ -22,6 +22,11 @@ import time
 import uuid
 
 
+local_modules = Path(__file__).resolve().parent.parent / 'phone'
+sys.path.insert(0, str(local_modules if local_modules.is_dir() else Path('/usr/lib/xr-synapse/phone')))
+from catalog import atomic_file, publish_catalog
+
+
 class Tunnel(http.client.HTTPConnection):
     def __init__(self, path):
         super().__init__("localhost", timeout=5)
@@ -134,16 +139,6 @@ class Bridge:
         return data
 
 
-def atomic_file(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-        try:
-            out.write(data)
-            out.flush()
-            os.replace(out.name, path)
-        finally:
-            Path(out.name).unlink(missing_ok=True)
-
-
 def sync(bridge, directory, previous):
     rows = []
     cache = {}
@@ -174,6 +169,7 @@ def sync(bridge, directory, previous):
     manifest = directory / "apps.json"
     if not manifest.exists() or manifest.read_bytes() != catalogue:
         atomic_file(manifest, catalogue)
+        publish_catalog(directory.parent)
     live = {digest + ".png" for _, digest in cache.values()}
     for f in directory.glob("*.png"):
         if f.name not in live:
@@ -251,6 +247,7 @@ def serve(bridge, channel, directory):
             if msg["state"] == "frozen":
                 if directory.exists():
                     shutil.rmtree(directory)
+                    publish_catalog(directory.parent)
                 cache = {}
                 active = False
             else:
@@ -287,6 +284,7 @@ def serve(bridge, channel, directory):
                     seen_notices = None
             except (ValueError, OSError, KeyError, http.client.HTTPException):
                 shutil.rmtree(directory)
+                publish_catalog(directory.parent)
                 cache = {}
                 active = False
                 pending = None
@@ -300,7 +298,7 @@ def main():
     parser.add_argument("fd", type=int)
     args = parser.parse_args()
     bridge = Bridge(args.config)
-    directory = Path(os.environ["XDG_RUNTIME_DIR"]) / "xr-synapse" / "android-apps"
+    directory = Path(os.environ["XDG_RUNTIME_DIR"]) / "xr-synapse" / "cloud-apps"
 
     def stop(_number, _frame):
         raise SystemExit(0)
@@ -312,6 +310,7 @@ def main():
     finally:
         if directory.exists():
             shutil.rmtree(directory)
+            publish_catalog(directory.parent)
 
 
 if __name__ == "__main__":

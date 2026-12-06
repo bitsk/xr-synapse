@@ -284,7 +284,7 @@ impl Bus {
             Adapter::Observed { .. } | Adapter::State { .. } | Adapter::Failed { .. } => {
                 Feature::Schedule
             }
-            Adapter::Offer { .. } | Adapter::Paired { .. } | Adapter::Withdraw { .. } => {
+            Adapter::Unpaired {} | Adapter::Offer { .. } | Adapter::Paired { .. } | Adapter::Withdraw { .. } => {
                 Feature::Offers
             }
             Adapter::Window { .. } | Adapter::Closed { .. } => Feature::WindowLeases,
@@ -342,6 +342,17 @@ impl Bus {
                 p.transition = None;
                 p.state = Some(state);
                 p.idle = Instant::now();
+            }
+            Adapter::Unpaired {} => {
+                ensure!(r == Realm::Phone, "invalid unlink origin");
+                p.enrolled = None;
+                p.offers.clear();
+                p.pairing = None;
+                p.notices = 0;
+                self.otp = None;
+                if self.pending.as_ref().is_some_and(|pending| pending.realm == r) {
+                    self.cancel();
+                }
             }
             Adapter::Paired {
                 request,

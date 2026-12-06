@@ -85,6 +85,15 @@ def main():
                 children.append(child)
                 unit_channels.append(broker_end)
                 command.extend(["--adapter", f"cloud_android={broker_end.fileno()}"])
+            phone = Path(__file__).with_name("xr-synapse-phone")
+            if phone.exists() and not any(b.startswith("phone=") for b in args.adapter):
+                broker_end, adapter_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                with adapter_end:
+                    children.append(subprocess.Popen([phone, str(adapter_end.fileno())],
+                        pass_fds=[adapter_end.fileno()], env={k: os.environ[k] for k in
+                            ("HOME","XDG_RUNTIME_DIR","XDG_CONFIG_HOME","DBUS_SESSION_BUS_ADDRESS") if k in os.environ}))
+                unit_channels.append(broker_end)
+                command.extend(["--adapter", f"phone={broker_end.fileno()}"])
             for realm, unit, digest in args.unit:
                 broker_end, adapter_end = socket.socketpair(
                     socket.AF_UNIX, socket.SOCK_SEQPACKET

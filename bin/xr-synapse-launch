@@ -13,7 +13,33 @@ import sys
 
 def main(package):
     runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "xr-synapse"
-    apps = json.loads((runtime / "android-apps/apps.json").read_bytes())
+    if package.startswith("9phone."):
+        phone_package = package.removeprefix("9phone.")
+        if (runtime / "phone-apps/apps.json").is_file():
+            apps = json.loads((runtime / "phone-apps/apps.json").read_bytes())
+            if any(a["package"] == phone_package and a["visible"] for a in apps):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+                    stream.connect(str(runtime / "phone.sock"))
+                    stream.settimeout(70)
+                    stream.sendall(json.dumps(dict(op="media",package=phone_package)).encode() + b"\n")
+                    with stream.makefile("rb", buffering=0) as reply:
+                        if reply.readline(64) != b"OK H264 BT709 LIMITED LEFT\n":
+                            raise ValueError("phone display unavailable")
+                    stream.settimeout(None)
+                    app = next(a for a in apps if a["package"] == phone_package)
+                    with subprocess.Popen([Path(__file__).with_name("xr-synapse-window"),
+                                           "xr-synapse-"+package, app["label"], "h264"],
+                                          stdin=stream,stdout=stream) as window:
+                        try:
+                            return window.wait()
+                        finally:
+                            if window.poll() is None:
+                                window.terminate()
+        raise ValueError("phone application unavailable")
+    cloud = runtime / "cloud-apps"
+    if not cloud.is_dir():
+        cloud = runtime / "android-apps"
+    apps = json.loads((cloud / "apps.json").read_bytes())
     app = next(a for a in apps if a["package"] == package and a.get("visible", True))
     config = Path(
         os.environ.get("XROS_RVAB_CONFIG")
@@ -40,7 +66,7 @@ def main(package):
     codec = private.get("codec", "h264")
     if codec not in ("h264", "h265"):
         raise ValueError("invalid encoded format")
-    lease = (runtime / "android-apps").stat()
+    lease = cloud.stat()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
         stream.settimeout(12)
         stream.connect(str(path))
@@ -75,7 +101,7 @@ def main(package):
                         return window.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
                         if not os.path.samestat(
-                            lease, (runtime / "android-apps").stat()
+                            lease, cloud.stat()
                         ):
                             return 1
             finally:

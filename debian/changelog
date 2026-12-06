@@ -1,3 +1,9 @@
+xr-synapse (1.0.0~lumen4) unstable; urgency=medium
+
+  * Add the consent-gated Wi-Fi phone adapter and Android companion.
+
+ -- bits <bigbits@hackx.cc>  Sun, 06 Dec 2026 22:27:01 +0800
+
 xr-synapse (1.0.0~lumen3) unstable; urgency=medium
 
   * Accept the compact H.264 and H.265 parser package for display decoding.

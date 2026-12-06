@@ -34,3 +34,27 @@ The RVAB notification listener requires permission on the guest. The broker expo
 ## Acceptance
 
 Run `tests/check_bus.py PATH_TO_XR_SYNAPSE --wm-fixture PATH_TO_COGNITIVE_FIXTURE` after building the locked release. The test negotiates five controlled adapter endpoints, checks four protected operations on both the broker transport and the HyperSpace host controller fixture, rejects reuse, and checks local OTP and state acknowledgement. Add `--idle-freeze` to wait for the full idle interval. `tests/check_unit.py PATH_TO_XR_SYNAPSE` uses the current systemd user manager and one uniquely named transient service to exercise actual cgroup freeze/thaw, query its independent `FreezerState`, and clean up. Hardware-specific endpoint and presentation measurements require connected providers and a headset.
+
+## Physical Android phone
+
+Install the signed [Android companion](android-companion/) on the phone. In
+Settings → 灵犀跨端 → 手机互联, enable the Wi-Fi listener, select 开始配对 and
+choose the displayed headset in the phone app. Enter the headset's six digits on
+the phone and approve the matching card with the headset controller. The code
+is single-use. The first TLS connection exchanges certificate commitments only.
+The phone checks the code locally against both certificates and fresh nonces.
+Application data uses a new TLS 1.3 connection with mutual certificate pinning.
+The public discovery probe contains a protocol marker, short session label and ports.
+
+Select screen sharing in the companion before opening a phone app from the Dock.
+Android asks which content to share. Confirm the requested app in the companion.
+Android controls sharing consent, secure surfaces, notification redaction and
+foreground clipboard access. A focused OTP request can use an explicitly selected
+notification when Android makes its content available. The phone stops sharing
+on revocation or disconnect. Cloud Android continues to use its own enrollment.
+
+Both file directions and clipboard directions require a separate spatial approval
+over the session broker. The UI lists files in Downloads for sending. Incoming
+files appear in Downloads/LumenLink on either device after digest verification.
+Transfers are limited to 8 MiB and clipboard text to 16 KiB. Received names never
+overwrite existing headset files.

@@ -1,0 +1,29 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+import asyncio
+from pathlib import Path
+import signal
+import sys
+
+directory = Path(__file__).resolve().parent.parent / "phone"
+sys.path.insert(
+    0,
+    str(
+        directory
+        if (directory / "link.py").exists()
+        else Path("/usr/lib/xr-synapse/phone")
+    ),
+)
+from link import main
+
+
+async def run():
+    task = asyncio.create_task(main(int(sys.argv[1])))
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+asyncio.run(run())

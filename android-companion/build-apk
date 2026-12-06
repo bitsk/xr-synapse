@@ -1,0 +1,28 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+src=$(cd "$(dirname "$0")" && pwd)
+out=$(realpath -m "${1:?provide a private build directory outside the source tree}")
+case "$out/" in "$src/"*|/tmp/*) exit 2;; esac
+# Keep intermediate writes on the source filesystem.
+ancestor="$out"
+while ! test -e "$ancestor"; do ancestor=$(dirname "$ancestor"); done
+test "$(stat -c %d "$ancestor")" = "$(stat -c %d "$src")"
+sdk=${ANDROID_SDK_ROOT:?${ANDROID_HOME:-Set ANDROID_SDK_ROOT}}
+bt=$sdk/build-tools/${BUILD_TOOLS_VERSION:-35.0.0}
+jar=$sdk/platforms/android-36/android.jar
+umask 077
+mkdir -p "$out"
+work=$(mktemp -d "$out/apk.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/classes" "$work/dex"
+"$bt/aapt2" compile --dir "$src/res" -o "$work/res.zip"
+"$bt/aapt2" link -I "$jar" --manifest "$src/AndroidManifest.xml" -o "$work/app.apk" "$work/res.zip"
+javac -encoding UTF-8 --release 11 -classpath "$jar" -d "$work/classes" "$src"/src/org/openkylin/lumen/link/*.java
+jar cf "$work/app.jar" -C "$work/classes" .
+"$bt/d8" --lib "$jar" --min-api 30 --output "$work/dex" "$work/app.jar"
+(cd "$work/dex" && zip -q -0 "$work/app.apk" classes.dex)
+"$bt/zipalign" -f 4 "$work/app.apk" "$work/aligned.apk"
+"$bt/apksigner" sign --ks "${LINK_KEYSTORE:?set LINK_KEYSTORE}" --ks-pass env:LINK_KEY_PASSWORD --out "$work/signed.apk" "$work/aligned.apk"
+"$bt/apksigner" verify "$work/signed.apk"
+mv "$work/signed.apk" "$out/lumen-link.apk"

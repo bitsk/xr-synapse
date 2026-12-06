@@ -153,6 +153,7 @@ pub enum Adapter {
     Offer {
         offer: Offer,
     },
+    Unpaired {},
     Withdraw {
         offer: String,
     },

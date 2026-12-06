@@ -16,6 +16,9 @@ override_dh_auto_build:
 	cargo $(if $(XR_CARGO_CONFIG),--config $(XR_CARGO_CONFIG)) build --release --locked --offline --manifest-path $(BUILD_SRC)/Cargo.toml $(if $(XR_CARGO_TARGET),--target $(XR_CARGO_TARGET))
 
 override_dh_auto_install:
+	install -Dm644 phone/catalog.py debian/xr-synapse/usr/lib/xr-synapse/phone/catalog.py
+	install -Dm755 bin/xr-synapse-phone debian/xr-synapse/usr/bin/xr-synapse-phone
+	install -Dm644 phone/link.py debian/xr-synapse/usr/lib/xr-synapse/phone/link.py
 	install -Dm644 native/android-window.desktop debian/xr-synapse/usr/share/xr/synapse/android-window.desktop
 	install -Dm755 $(CARGO_TARGET_DIR)/$(if $(XR_CARGO_TARGET),$(XR_CARGO_TARGET)/)release/xr-synapse debian/xr-synapse/usr/bin/xr-synapse
 	install -Dm755 bin/xr-synapse-session debian/xr-synapse/usr/bin/xr-synapse-session
