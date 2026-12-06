@@ -42,8 +42,8 @@ public final class Displays extends IDisplays.Stub {
       if (launch==null || launch.getComponent()==null || !pkg.equals(launch.getComponent().getPackageName())
           || !launch.resolveActivityInfo(shell.getPackageManager(),0).exported) return -1;
       virtual=shell.getSystemService(DisplayManager.class).createVirtualDisplay("Lumen Link",WIDTH,HEIGHT,DPI,
-          encoder,DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-          | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION | DisplayManager.VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL);
+          encoder,DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+          | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
       if (virtual==null) return -1;
       int id=virtual.getDisplay().getDisplayId();
       launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
