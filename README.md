@@ -41,10 +41,11 @@ Install the signed [Android companion](android-companion/) on the phone. In
 Settings → 灵犀跨端 → 手机互联, enable the Wi-Fi listener, select 开始配对 and
 choose the displayed headset in the phone app. Enter the headset's six digits on
 the phone and approve the matching card with the headset controller. The code
-is single-use. The first TLS connection exchanges certificate commitments only.
+is single-use. The first TLS connection exchanges discovery metadata or certificate commitments.
 The phone checks the code locally against both certificates and fresh nonces.
 Application data uses a new TLS 1.3 connection with mutual certificate pinning.
-The public discovery probe contains a protocol marker, short session label and ports.
+The multicast presence probe and reply contain only a constant protocol marker.
+The instance label and listener port are exchanged inside TLS.
 
 Select screen sharing in the companion before opening a phone app from the Dock.
 Android asks which content to share. Confirm the requested app in the companion.

@@ -187,18 +187,7 @@ class Discovery(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, remote):
         if data == PROBE and ipaddress.ip_address(remote[0]) in self.subnet:
-            s = self.service
-            self.transport.sendto(
-                b" ".join(
-                    [
-                        PROBE,
-                        s.tag.encode(),
-                        str(s.port(s.bootstrap)).encode(),
-                        str(s.port(s.listener) or s.port(s.bootstrap)).encode(),
-                    ]
-                ),
-                remote,
-            )
+            self.transport.sendto(PROBE, remote)
 
 
 class Phone:
@@ -260,15 +249,18 @@ class Phone:
 
     async def pairing(self, reader, writer):
         try:
+            check(self.known_network(writer))
+            msg = await receive(reader, 5)
+            if msg == {"op": "discover"}:
+                await send(writer, instance=self.tag, link=self.port(self.listener))
+                return
             check(
-                self.known_network(writer)
-                and not self.peer
+                not self.peer
                 and time.monotonic() < self.until
                 and not self.candidate
                 and time.monotonic() >= self.retry
             )
             self.candidate = writer
-            msg = await receive(reader, 5)
             check(msg["op"] == "commit" and DIGEST.fullmatch(msg["commit"]))
             der = base64.b64decode(msg["cert"], validate=True)
             check(64 <= len(der) <= 8192)
@@ -492,7 +484,7 @@ class Phone:
                         self.bootstrap = await asyncio.start_server(
                             self.pairing,
                             addr,
-                            0,
+                            38765,
                             ssl=context(self.identity),
                             ssl_handshake_timeout=5,
                         )

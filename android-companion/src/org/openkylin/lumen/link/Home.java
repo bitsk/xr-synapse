@@ -90,6 +90,11 @@ public final class Home extends Activity {
     button("允许投屏控制", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
     button("选择共享通知权限",
         () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+    button("允许显示连接和测试通知", () -> {
+      if (Build.VERSION.SDK_INT >= 33
+          && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != 0)
+        requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 15);
+    });
     button("发送本机测试通知", () -> {
       if (Link.current == null || !Link.current.connected()) {
         toast("请先连接头显");
@@ -142,9 +147,7 @@ public final class Home extends Activity {
         getSharedPreferences("link", 0).edit().clear().commit();
       toast("配对已清除");
     });
-    if (Build.VERSION.SDK_INT >= 33
-        && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != 0)
-      requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 15);
+
   }
   private void toast(String s) {
     Toast.makeText(this, s, Toast.LENGTH_SHORT).show();

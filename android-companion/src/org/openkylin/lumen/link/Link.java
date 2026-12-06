@@ -147,6 +147,7 @@ public final class Link extends Service {
   }
   private synchronized void scan() throws Exception {
     nearby.clear();
+    Set<InetAddress> seen = new HashSet<>();
     ConnectivityManager cm = getSystemService(ConnectivityManager.class);
     for (Network net : cm.getAllNetworks()) {
       NetworkCapabilities caps = cm.getNetworkCapabilities(net);
@@ -170,19 +171,22 @@ public final class Link extends Service {
             } catch (SocketTimeoutException e) {
               break;
             }
-            String[] bits =
-                new String(reply.getData(), 0, reply.getLength(), StandardCharsets.US_ASCII)
-                    .split(" ");
-            if (bits.length != 4 || !bits[0].equals("LUMEN-PHONE/1")
-                || !bits[1].matches("[a-f0-9]{6}"))
+            if (!Arrays.equals(query, Arrays.copyOf(reply.getData(), reply.getLength()))
+                || lp.getRoutes().stream().noneMatch(
+                    route -> !route.hasGateway() && route.matches(reply.getAddress()))
+                || seen.size() >= 16 || !seen.add(reply.getAddress()))
               continue;
-            int p = Integer.parseInt(bits[2]), l = Integer.parseInt(bits[3]);
-            if (p < 1 || p > 65535 || l < 1 || l > 65535)
-              continue;
-            if (lp.getRoutes().stream().noneMatch(
-                    route -> !route.hasGateway() && route.matches(reply.getAddress())))
-              continue;
-            nearby.put("Lumen " + bits[1], new Endpoint(net, reply.getAddress(), p, l));
+            String pin = getSharedPreferences("link", 0).getString("head", null);
+            try (Wire probe = new Wire(net, reply.getAddress(), 38765, pin)) {
+              probe.send(Wire.msg("op", "discover"));
+              JSONObject meta = probe.read();
+              String tag = meta.getString("instance");
+              int port = meta.getInt("link");
+              if (tag.matches("[a-f0-9]{6}") && port >= 0 && port <= 65535)
+                nearby.put("Lumen " + tag, new Endpoint(net, reply.getAddress(), 38765, port));
+            } catch (Exception refused) {
+              // Other Wi-Fi peers can answer the presence probe.
+            }
           }
         }
       }
